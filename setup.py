@@ -9,6 +9,7 @@ from pathlib import Path
 import platform
 import re
 import shutil
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -25,6 +26,7 @@ JUNIE_HOME = Path(os.environ.get("JUNIE_HOME") or str(Path.home() / ".junie")).e
 def junie_path(key):
     return JUNIE_HOME / "models" / f"{key}-local.json"
 JUNIE_INSTALLER = "https://junie.jetbrains.com/install.sh"
+QWEN_INSTALLER = "https://qwen-code-assets.oss-cn-hangzhou.aliyuncs.com/installation/install-qwen-standalone.sh"
 # Never proxy local prompts or follow HTTP redirects.
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs):
@@ -177,6 +179,58 @@ def ensure_junie():
     report("Junie CLI", "ALREADY INSTALLED" if installed else "INSTALLED",
            (version.stdout or version.stderr).strip())
     return binary
+
+def find_qwen():
+    existing = shutil.which("qwen")
+    if existing:
+        return existing
+    # Official standalone shim and standard Apple Silicon Homebrew location.
+    for candidate in (Path.home() / ".local" / "bin" / "qwen",
+                      Path("/opt/homebrew/bin/qwen")):
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return None
+
+def ensure_qwen():
+    binary = find_qwen()
+    installed = bool(binary)
+    if not binary:
+        print("Installing Qwen Code via the official standalone installer...", flush=True)
+        with tempfile.TemporaryDirectory(prefix="qwen-install-") as directory:
+            installer = str(Path(directory) / "install.sh")
+            subprocess.run(["curl", "--fail", "--silent", "--show-error", "--location",
+                            "--proto", "=https", "--proto-redir", "=https",
+                            "--connect-timeout", "20", "--max-time", "180",
+                            "--output", installer, QWEN_INSTALLER], check=True, timeout=190)
+            # The official standalone archive includes Node.js. Do not silently
+            # switch installers or package managers on a failed download.
+            subprocess.run(["/bin/bash", installer, "--method", "standalone"],
+                           check=True, timeout=900)
+        binary = find_qwen()
+        if not binary:
+            raise RuntimeError("Qwen Code installer completed but executable was not found; inspect installer output")
+    version = run(binary, "--version", timeout=60)
+    report("Qwen Code CLI", "ALREADY INSTALLED" if installed else "INSTALLED",
+           (version.stdout or version.stderr).strip())
+    return binary
+
+def qwen_launch_command(binary, key):
+    # Explicit model and provider selection; placeholder is only for local DMR.
+    model = "docker.io/" + MODELS[key][0]
+    return "DMR_API_KEY=not-needed " + shlex.join(
+        [binary or "qwen", "--auth-type", "openai", "--model", model])
+
+def report_qwen_status(binary):
+    if not binary:
+        report("Qwen Code CLI", "MISSING", "use --install --agent qwen")
+        return False
+    try:
+        version = run(binary, "--version", timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        report("Qwen Code CLI", "FAILED", "version check failed")
+        return False
+    report("Qwen Code CLI", "ALREADY INSTALLED", (version.stdout or version.stderr).strip())
+    return True
 
 def report(component, state, detail=""):
     print(f"[{state}] {component}" + (f" — {detail}" if detail else ""), flush=True)
@@ -391,14 +445,39 @@ def self_test():
         pass
     else:
         raise AssertionError("Unknown ps output was accepted")
-    print("Configuration, running-model parser and temporary-file self-tests passed (no Docker or user settings writes).")
+    # Installer and CLI status tests use mocks: never download or run real tools.
+    from unittest.mock import patch
+    module = sys.modules[__name__]
+    version = subprocess.CompletedProcess(["qwen", "--version"], 0, "0.29.1", "")
+    with patch.object(module, "find_qwen", return_value="/test/qwen"), \
+         patch.object(module, "run", return_value=version), \
+         patch.object(subprocess, "run") as installer:
+        assert ensure_qwen() == "/test/qwen"
+        assert not installer.called
+        assert report_qwen_status("/test/qwen") is True
+    with patch.object(module, "find_qwen", side_effect=[None, "/test/qwen"]), \
+         patch.object(module, "run", return_value=version), \
+         patch.object(subprocess, "run") as installer:
+        assert ensure_qwen() == "/test/qwen"
+        assert installer.call_count == 2
+        assert installer.call_args_list[0].args[0][-1] == QWEN_INSTALLER
+        assert installer.call_args_list[1].args[0][-2:] == ["--method", "standalone"]
+    assert report_qwen_status(None) is False
+    with patch.object(module, "run", side_effect=subprocess.TimeoutExpired("qwen", 60)):
+        assert report_qwen_status("/test/qwen") is False
+    for key in MODELS:
+        command = shlex.split(qwen_launch_command("/path with spaces/qwen", key))
+        assert command == ["DMR_API_KEY=not-needed", "/path with spaces/qwen",
+                           "--auth-type", "openai", "--model", "docker.io/" + MODELS[key][0]]
+    assert both["context"]["autoCompactThreshold"] == 0.65
+    print("Configuration, parser, installer-mock and temporary-file self-tests passed (no downloads, Docker or user settings writes).")
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--apply", action="store_true", help="apply after closing all agent sessions")
     mode.add_argument("--self-test", action="store_true", help="test configuration and temporary files")
-    mode.add_argument("--install", action="store_true", help="install Junie and selected models if missing")
+    mode.add_argument("--install", action="store_true", help="install selected agent CLIs and models if missing")
     mode.add_argument("--check", action="store_true", help="read-only diagnostics; nonzero if not fully configured")
     parser.add_argument("--context", type=int, choices=[32768, 49152, 65536, 98304],
                         default=DEFAULT_CONTEXT)
@@ -467,8 +546,11 @@ def main():
             profiles.append((path, raw, original, junie_profile(args.context, key)))
 
     binary = find_junie() if configure_junie else None
+    qwen_binary = find_qwen() if configure_qwen else None
     ready = True
     if args.check:
+        if configure_qwen:
+            ready = report_qwen_status(qwen_binary) and ready
         if configure_junie:
             if binary:
                 try:
@@ -519,6 +601,14 @@ def main():
             report("Junie CLI", "ALREADY INSTALLED", (version.stdout or version.stderr).strip())
         else:
             report("Junie CLI", "MISSING", "profile only; use --install")
+    if configure_qwen:
+        if args.install:
+            qwen_binary = ensure_qwen()
+        elif qwen_binary:
+            if not report_qwen_status(qwen_binary):
+                raise RuntimeError("Existing Qwen Code executable failed its version check")
+        else:
+            report("Qwen Code CLI", "MISSING", "profile only; use --install --agent qwen")
     for model in selected:
         if model not in missing:
             report(model, "ALREADY INSTALLED")
@@ -555,9 +645,14 @@ def main():
         save_settings(raw, desired, path)
     report("Setup", "COMPLETE", "stored settings and short smoke tests only; full 96K not validated")
     if configure_junie:
-        import shlex
         for key in keys:
             print(f"  {shlex.quote(binary or 'junie')} --model custom:{key}-local")
+    if configure_qwen:
+        print("Qwen Code launch commands (run from an authorized project root):")
+        for key in keys:
+            print("  " + qwen_launch_command(qwen_binary, key))
+        if not qwen_binary:
+            print("  Install the executable first with --install --agent qwen.")
     print("Close the current agent session and unload its model before switching models.")
     return 0
 
