@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Install Junie CLI and configure Qwen3.6 on an authorized local macOS runner."""
+"""Install local Qwen3.6/Qwen3.8 profiles on an authorized macOS runner."""
 import argparse
 import copy
 import datetime
@@ -13,13 +13,17 @@ import subprocess
 import sys
 import tempfile
 import urllib.request
+import urllib.parse
 
 MODEL = "ai/qwen3.6:35b-a3b-q4_K_M"
 MODEL_ID = "docker.io/" + MODEL
+MODELS = {"qwen36": (MODEL, "Qwen3.6"), "qwen38": ("ai/qwen3.8:latest", "Qwen3.8")}
+DEFAULT_CONTEXT = 98304
 BASE = "http://127.0.0.1:12434/engines/v1"
 SETTINGS = Path.home() / ".qwen" / "settings.json"
 JUNIE_HOME = Path(os.environ.get("JUNIE_HOME") or str(Path.home() / ".junie")).expanduser().absolute()
-JUNIE_PROFILE = JUNIE_HOME / "models" / "qwen36-local.json"
+def junie_path(key):
+    return JUNIE_HOME / "models" / f"{key}-local.json"
 JUNIE_INSTALLER = "https://junie.jetbrains.com/install.sh"
 # Never proxy local prompts or follow HTTP redirects.
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -35,9 +39,9 @@ def run(*args, timeout=60, check=True):
 def docker(*args, **kwargs):
     return run("docker", "model", *args, **kwargs)
 
-def api(path, payload=None, timeout=30):
+def api(path, payload=None, timeout=30, base=BASE):
     data = None if payload is None else json.dumps(payload).encode()
-    req = urllib.request.Request(BASE + path, data=data,
+    req = urllib.request.Request(base + path, data=data,
                                  headers={"Content-Type": "application/json"})
     with HTTP.open(req, timeout=timeout) as response:
         return json.load(response)
@@ -48,7 +52,9 @@ def obj(parent, key):
         raise ValueError(f"{key} must be a JSON object")
     return value
 
-def profile(original, context):
+def profile(original, context, key="qwen36"):
+    model, label = MODELS[key]
+    model_id = "docker.io/" + model
     cfg = copy.deepcopy(original)
     obj(cfg, "env")["DMR_API_KEY"] = "not-needed"
     ctx = obj(cfg, "context")
@@ -63,11 +69,13 @@ def profile(original, context):
     entries = providers.setdefault("openai", [])
     if not isinstance(entries, list) or not all(isinstance(e, dict) for e in entries):
         raise ValueError("modelProviders.openai must be a list of objects")
-    aliases = {MODEL, MODEL_ID}
+    aliases = {"docker.io/" + model, model}
+    if model.endswith(":latest"):
+        aliases |= {model[:-7], "docker.io/" + model[:-7]}
     matches = [e for e in entries if e.get("id") in aliases]
     # Duplicate IDs cannot reliably represent independent backend contexts.
     entry = copy.deepcopy(matches[0]) if matches else {}
-    entry.update(id=MODEL_ID, name=f"Qwen3.6 Local {context // 1024}K",
+    entry.update(id=model_id, name=f"{label} Local {context // 1024}K",
                  envKey="DMR_API_KEY", baseUrl=BASE)
     gen = obj(entry, "generationConfig")
     gen.update(timeout=600000, streamIdleTimeoutMs=600000, maxRetries=1,
@@ -87,7 +95,7 @@ def profile(original, context):
         new_entries.append(entry)
     providers["openai"] = new_entries
     obj(obj(cfg, "security"), "auth")["selectedType"] = "openai"
-    obj(cfg, "model")["name"] = MODEL_ID
+    obj(cfg, "model")["name"] = model_id
     return cfg
 
 def read_settings(path=SETTINGS):
@@ -104,7 +112,7 @@ def save_settings(raw, cfg, path=SETTINGS):
     if path.is_symlink() or current != raw:
         raise RuntimeError(f"{path} changed during setup; close agent clients and retry")
     if raw is not None and json.loads(raw) == cfg:
-        print(f"{path} already matches; no write needed.")
+        report(str(path), "UNCHANGED")
         return
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     backup = None
@@ -124,14 +132,15 @@ def save_settings(raw, cfg, path=SETTINGS):
     finally:
         if os.path.exists(temp):
             os.unlink(temp)
-    print(f"Updated {path}")
+    report(str(path), "CONFIGURED")
 
-def junie_profile(context):
-    # Both roles inherit the same endpoint/model; no second model download.
+def junie_profile(context, key="qwen36"):
+    model, label = MODELS[key]
+    # Both roles inherit the same endpoint/model; no separate faster model.
     # Leave output-token budgeting to Junie rather than overriding its requests.
     return {
-        "id": MODEL_ID,
-        "displayName": f"Qwen3.6 Local {context // 1024}K",
+        "id": "docker.io/" + model,
+        "displayName": f"{label} Local {context // 1024}K",
         "providerName": "Docker Model Runner",
         "baseUrl": BASE + "/chat/completions",
         "apiType": "OpenAICompletion",
@@ -151,6 +160,7 @@ def find_junie():
 
 def ensure_junie():
     binary = find_junie()
+    installed = bool(binary)
     if not binary:
         print("Installing Junie CLI using the official JetBrains installer...", flush=True)
         with tempfile.TemporaryDirectory(prefix="junie-install-") as directory:
@@ -164,8 +174,111 @@ def ensure_junie():
         if not binary:
             raise RuntimeError("Junie installer completed but executable was not found; inspect installer output")
     version = run(binary, "--version", timeout=60)
-    print("Junie CLI:", (version.stdout or version.stderr).strip())
+    report("Junie CLI", "ALREADY INSTALLED" if installed else "INSTALLED",
+           (version.stdout or version.stderr).strip())
     return binary
+
+def report(component, state, detail=""):
+    print(f"[{state}] {component}" + (f" — {detail}" if detail else ""), flush=True)
+
+def model_alias(name):
+    name = name.lower().removeprefix("docker.io/")
+    return name if ":" in name else name + ":latest"
+
+def combined_profile(original, context, keys):
+    cfg = original
+    for key in keys:
+        cfg = profile(cfg, context, key)
+    # Qwen3.6 is primary when both are selected; a single selected model is primary.
+    primary = "qwen36" if "qwen36" in keys else keys[0]
+    cfg["model"]["name"] = "docker.io/" + MODELS[primary][0]
+    return cfg
+
+def config_matches(rows, model, context, flags):
+    """True: exact stored config; False: known mismatch; None: unknown format."""
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        return None
+    matches = []
+    for row in rows:
+        name = row.get("Model")
+        if not isinstance(name, str) or not isinstance(row.get("Config"), dict):
+            return None
+        if model_alias(name) == model_alias(model) and row.get("Mode") == "completion":
+            matches.append(row)
+    if not matches:
+        return False
+    if len(matches) != 1:
+        return None
+    row = matches[0]
+    config = row["Config"]
+    if str(row.get("Backend", "")).lower() != "llama.cpp":
+        return False
+    # Compare complete flag list, not just presence, to catch conflicting flags.
+    return config.get("context-size") == context and config.get("runtime-flags") == flags
+
+def stored_config(model, context, flags):
+    result = docker("configure", "show", model, check=False)
+    if result.returncode == 0:
+        try:
+            return config_matches(json.loads(result.stdout), model, context, flags)
+        except ValueError:
+            pass
+    # Older clients may lack 'configure show' even when the daemon has GET support.
+    # This GET is read-only. Never assume a cached receipt is the live configuration.
+    try:
+        rows = api("/_configure?" + urllib.parse.urlencode({"model": model}),
+                   base="http://127.0.0.1:12434/engines")
+        return config_matches(rows, model, context, flags)
+    except (OSError, ValueError):
+        return None
+
+def loaded_models():
+    result = docker("ps").stdout
+    names = []
+    for line in result.splitlines():
+        # docker model ps emits a table; accept known registry names only.
+        line = line.strip()
+        if not line or line.upper().startswith("MODEL NAME"):
+            continue
+        name = line.split()[0]
+        if "/" not in name:
+            raise RuntimeError("Unrecognized docker model ps output; inspect manually")
+        names.append(name)
+    return names
+
+def unload(model):
+    names = loaded_models()
+    if not any(model_alias(name) == model_alias(model) for name in names):
+        return
+    docker("unload", model)
+    if any(model_alias(name) == model_alias(model) for name in loaded_models()):
+        raise RuntimeError(f"{model} still loaded after unload")
+    report(model, "UNLOADED")
+
+def smoke_test(model, context):
+    before = docker("logs", timeout=60)
+    pattern = r"n_slots\s*=\s*(\d+).*?n_ctx_slot\s*=\s*(\d+)"
+    prior = re.findall(pattern, before.stdout + before.stderr)
+    started = datetime.datetime.now()
+    response = api("/chat/completions", {
+        "model": "docker.io/" + model,
+        "messages": [{"role": "user", "content": "Reply with OK."}],
+        "max_tokens": 512, "stream": False}, timeout=600)
+    choices = response.get("choices", [])
+    if not choices or not isinstance(choices[0].get("message"), dict):
+        raise RuntimeError("Unexpected completion response")
+    message = choices[0]["message"]
+    if not (message.get("content") or message.get("reasoning_content")):
+        raise RuntimeError("Empty completion")
+    after = docker("logs", timeout=60)
+    actual = re.findall(pattern, after.stdout + after.stderr)
+    names = loaded_models()
+    if not names or any(model_alias(n) != model_alias(model) for n in names):
+        raise RuntimeError("Cannot attribute runtime confirmation to the selected model")
+    if len(actual) <= len(prior) or actual[-1] != ("1", str(context)):
+        raise RuntimeError("Fresh n_slots=1 / n_ctx_slot confirmation not found; inspect runner logs")
+    report(model, "PASSED", f"short inference; slots=1, context={context}; "
+           f"{(datetime.datetime.now()-started).total_seconds():.1f}s")
 
 def self_test():
     original = {"env": {"KEEP": "yes"}, "context": {"fileName": "QWEN.md"},
@@ -193,6 +306,22 @@ def self_test():
         assert j["maxContextLength"] == context
         assert "apiKey" not in j
         assert "primaryModel" not in j and "fasterModel" not in j
+    both = combined_profile(original, DEFAULT_CONTEXT, list(MODELS))
+    assert both["model"]["name"] == MODEL_ID
+    assert combined_profile(both, DEFAULT_CONTEXT, list(MODELS)) == both
+    for key, (model, _) in MODELS.items():
+        j = junie_profile(DEFAULT_CONTEXT, key)
+        assert j["id"] == "docker.io/" + model and j["maxContextLength"] == DEFAULT_CONTEXT
+        matches = [e for e in both["modelProviders"]["openai"] if e["id"] == j["id"]]
+        assert len(matches) == 1
+        assert matches[0]["generationConfig"]["contextWindowSize"] == DEFAULT_CONTEXT
+    sample = [{"Model": MODEL, "Backend": "llama.cpp", "Mode": "completion",
+               "Config": {"context-size": DEFAULT_CONTEXT, "runtime-flags": ["--parallel", "1"]}}]
+    assert config_matches(sample, MODEL, DEFAULT_CONTEXT, ["--parallel", "1"]) is True
+    assert config_matches(sample, MODEL, 65536, ["--parallel", "1"]) is False
+    assert config_matches(sample, MODEL, DEFAULT_CONTEXT, ["--parallel", "2"]) is False
+    assert config_matches({}, MODEL, DEFAULT_CONTEXT, []) is None
+    assert config_matches([], MODEL, DEFAULT_CONTEXT, []) is False
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory) / "profile.json"
         save_settings(None, junie_profile(65536), path)
@@ -216,130 +345,165 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--apply", action="store_true", help="apply after closing all agent sessions")
     mode.add_argument("--self-test", action="store_true", help="test configuration and temporary files")
-    mode.add_argument("--install", action="store_true", help="install Junie CLI if missing, pull model if missing, and apply")
+    mode.add_argument("--install", action="store_true", help="install Junie and selected models if missing")
+    mode.add_argument("--check", action="store_true", help="read-only diagnostics; nonzero if not fully configured")
     parser.add_argument("--context", type=int, choices=[32768, 49152, 65536, 98304],
-                        default=98304)
-    parser.add_argument("--pull", action="store_true", help="download model if missing")
-    parser.add_argument("--agent", choices=["both", "junie", "qwen"], default="both",
-                        help="configure both agent profiles (default), Junie only, or Qwen Code only")
-    parser.add_argument("--q8-cache", action="store_true",
-                        help="experimental quantized K/V cache with flash attention")
+                        default=DEFAULT_CONTEXT)
+    parser.add_argument("--model", choices=["both", "qwen36", "qwen38"], default="both")
+    parser.add_argument("--pull", action="store_true", help="download missing selected models")
+    parser.add_argument("--agent", choices=["both", "junie", "qwen"], default="both")
+    parser.add_argument("--q8-cache", action="store_true", help="experimental quantized K/V cache")
+    parser.add_argument("--verify", action="store_true", help="repeat short inference even if configured")
     args = parser.parse_args()
     if args.self_test:
         self_test()
         return
+    if args.check and (args.pull or args.verify):
+        parser.error("--check cannot download or run inference")
+    keys = list(MODELS) if args.model == "both" else [args.model]
+    selected = [MODELS[key][0] for key in keys]
     configure_junie = args.agent in ("both", "junie")
     configure_qwen = args.agent in ("both", "qwen")
     flags = ["--parallel", "1"]
     if args.q8_cache:
         flags += ["--flash-attn", "on", "--cache-type-k", "q8_0", "--cache-type-v", "q8_0"]
-    command = ["--context-size", str(args.context), MODEL, "--", *flags]
-    print("Target: Docker Desktop / native llama.cpp Metal")
-    print("docker model configure " + " ".join(command))
-    if configure_qwen:
-        print(f"Qwen Code: {SETTINGS}; context={args.context}; compaction=0.65; output=4096")
-    if configure_junie:
-        print(f"Junie: {JUNIE_PROFILE}; context={args.context}; model=custom:qwen36-local")
-    if not (args.apply or args.install):
-        print("Dry run: no changes. Close model clients, then use --install or --apply.")
+    for model in selected:
+        print("docker model configure --context-size", args.context, model, "--", " ".join(flags))
+    if not (args.apply or args.install or args.check):
+        print("Dry run: no changes. Use --check, --install or --apply.")
         return
+    if sys.version_info < (3, 9):
+        raise RuntimeError("Python 3.9 or newer required")
+    report("Python", "VERIFIED", platform.python_version())
     if platform.system() != "Darwin" or platform.machine() != "arm64":
         raise RuntimeError("Run on Apple Silicon macOS")
     if os.geteuid() == 0:
         raise RuntimeError("Run as your regular user, without sudo")
+    report("Apple Silicon", "VERIFIED")
     if not shutil.which("docker"):
         raise RuntimeError("Install and start Docker Desktop with Model Runner enabled")
-    # Reject explicit remote overrides rather than modifying a remote runner.
     for key in ("DOCKER_HOST", "DOCKER_CONTEXT", "MODEL_RUNNER_HOST", "MODEL_RUNNER_CONTEXT"):
         if os.environ.get(key):
-            raise RuntimeError(f"Unset {key} after verifying you are using local Docker Desktop")
+            raise RuntimeError(f"Unset {key} only after verifying you are using local Docker Desktop")
     if run("docker", "context", "show").stdout.strip() != "desktop-linux":
-        raise RuntimeError("Select the local Docker Desktop context: docker context use desktop-linux")
+        raise RuntimeError("Use the authorized local Docker Desktop context")
+    report("Docker CLI / desktop-linux context", "VERIFIED")
     memory = int(run("sysctl", "-n", "hw.memsize").stdout.strip())
-    print(f"Physical memory: {memory / 1024**3:.0f} GiB")
-    if memory < 32 * 1024**3 and args.context == 98304:
-        raise RuntimeError("96K profile targets a 32 GiB or larger Mac; choose 64K or less")
-    if args.context == 98304:
-        print("WARNING: 96K is experimental on 32 GiB. Monitor memory pressure and swap.")
-    if configure_qwen:
-        raw, original = read_settings()
-        cfg = profile(original, args.context)
-    if configure_junie:
-        junie_raw, _ = read_settings(JUNIE_PROFILE)
-        junie_cfg = junie_profile(args.context)
+    report("Physical memory", "VERIFIED", f"{memory / 1024**3:.0f} GiB")
+    if memory < 32 * 1024**3 and args.context == DEFAULT_CONTEXT:
+        raise RuntimeError("96K profile targets a 32 GiB or larger Mac")
+    if args.context == DEFAULT_CONTEXT:
+        report("96K on 32 GiB", "WARNING", "experimental, especially dense Qwen3.8")
     status = docker("status").stdout
     if not re.search(r"llama\.cpp\s+Running", status, re.I):
         raise RuntimeError("Native llama.cpp runner not reported running; inspect docker model status")
+    report("Docker Model Runner / llama.cpp", "RUNNING")
     try:
-        models = api("/models")["data"]
-    except Exception as exc:
-        raise RuntimeError("Enable Docker Desktop Model Runner TCP support on port 12434") from exc
-    if not any(m.get("id") == MODEL_ID for m in models):
-        if not (args.pull or args.install):
-            raise RuntimeError(f"Model missing; rerun with --install or --apply --pull ({MODEL})")
-        print("Downloading model (large transfer)...", flush=True)
-        docker("pull", MODEL, timeout=7200)
-        if not any(m.get("id") == MODEL_ID for m in api("/models")["data"]):
-            raise RuntimeError("Downloaded model ID does not match expected API model ID")
-    binary = None
-    if configure_junie:
-        binary = ensure_junie() if args.install else find_junie()
-        if not binary:
-            print("Junie CLI is not installed; profile will be written. Use --install to install it.")
-    print("Currently loaded models (other models are not stopped):")
-    print(docker("ps").stdout.strip())
-    print("Unloading target model; all target clients must be closed.", flush=True)
-    unloaded = docker("unload", MODEL, check=False)
-    if unloaded.returncode and "no such model(s) running" not in (
-            unloaded.stdout + unloaded.stderr).lower():
-        raise RuntimeError("Could not unload target model; inspect docker model ps")
-    # Capture pre-change initialization lines to distinguish fresh runtime evidence.
-    before = docker("logs", timeout=60)
-    pattern = r"n_slots\s*=\s*(\d+).*?n_ctx_slot\s*=\s*(\d+)"
-    prior = re.findall(pattern, before.stdout + before.stderr)
-    print("Applying runner configuration...", flush=True)
-    docker("configure", *command)
-    try:
-        print("Running a short synthetic local inference test...", flush=True)
-        started = datetime.datetime.now()
-        response = api("/chat/completions", {
-            "model": MODEL_ID, "messages": [{"role": "user", "content": "Reply with OK."}],
-            "max_tokens": 512, "stream": False}, timeout=600)
-        choices = response.get("choices", [])
-        if not choices or not isinstance(choices[0].get("message"), dict):
-            raise RuntimeError("Unexpected completion response")
-        message = choices[0]["message"]
-        if not (message.get("content") or message.get("reasoning_content")):
-            raise RuntimeError("Empty completion")
-        print(f"Smoke response received in {(datetime.datetime.now()-started).total_seconds():.1f}s")
-        after = docker("logs", timeout=60)
-        actual = re.findall(pattern, after.stdout + after.stderr)
-        if len(actual) <= len(prior) or actual[-1] != ("1", str(args.context)):
-            raise RuntimeError("Fresh n_slots=1 / n_ctx_slot confirmation not found; inspect runner logs")
-        print(f"Confirmed n_slots=1, n_ctx_slot={args.context}")
-        if configure_qwen:
-            save_settings(raw, cfg)
-        if configure_junie:
-            save_settings(junie_raw, junie_cfg, JUNIE_PROFILE)
-    except Exception:
-        print("Runner or agent settings may have changed; inspect backups and reapply a known profile.",
-              file=sys.stderr)
-        print("To return to 64K, close clients and rerun with --apply --context 65536.",
-              file=sys.stderr)
-        raise
-    print("Setup complete.")
+        model_ids = {model_alias(m["id"]) for m in api("/models")["data"]}
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise RuntimeError("Verify authorized local Model Runner TCP support on port 12434") from exc
+
+    profiles = []
     if configure_qwen:
-        print("Qwen Code: restart the agent before use (IDE only if using Air).")
+        raw, original = read_settings()
+        profiles.append((SETTINGS, raw, original, combined_profile(original, args.context, keys)))
+    if configure_junie:
+        for key in keys:
+            path = junie_path(key)
+            raw, original = read_settings(path)
+            profiles.append((path, raw, original, junie_profile(args.context, key)))
+
+    binary = find_junie() if configure_junie else None
+    ready = True
+    if args.check:
+        if configure_junie:
+            if binary:
+                try:
+                    version = run(binary, "--version", timeout=60)
+                    report("Junie CLI", "ALREADY INSTALLED", (version.stdout or version.stderr).strip())
+                except (OSError, subprocess.SubprocessError):
+                    report("Junie CLI", "FAILED", "version check failed")
+                    ready = False
+            else:
+                report("Junie CLI", "MISSING")
+                ready = False
+        for model in selected:
+            present = model_alias(model) in model_ids
+            report(model, "ALREADY INSTALLED" if present else "MISSING")
+            match = stored_config(model, args.context, flags) if present else False
+            report(model + " stored runtime", "CONFIGURED" if match is True else
+                   "UNVERIFIED" if match is None else "NEEDS CONFIGURATION")
+            ready = ready and present and match is True
+        for path, raw, original, desired in profiles:
+            matches = raw is not None and original == desired
+            report(str(path), "UNCHANGED" if matches else "NEEDS CONFIGURATION")
+            ready = ready and matches
+        report("Runtime inference", "SKIPPED", "read-only check; no model loaded")
+        return 0 if ready else 1
+
+    # Preflight all files before any model/config mutations.
+    missing = [m for m in selected if model_alias(m) not in model_ids]
+    if missing and not (args.install or args.pull):
+        raise RuntimeError("Models missing; use --install or --apply --pull")
+    active = loaded_models()
+    allowed = {model_alias(m) for m in selected}
+    if any(model_alias(n) not in allowed for n in active):
+        raise RuntimeError("Other models are loaded; stop them manually before setup")
+    if configure_junie:
+        if args.install:
+            binary = ensure_junie()
+        elif binary:
+            version = run(binary, "--version", timeout=60)
+            report("Junie CLI", "ALREADY INSTALLED", (version.stdout or version.stderr).strip())
+        else:
+            report("Junie CLI", "MISSING", "profile only; use --install")
+    for model in selected:
+        if model not in missing:
+            report(model, "ALREADY INSTALLED")
+        else:
+            report(model, "INSTALLING", "large model download")
+            docker("pull", model, timeout=7200)
+            if model_alias(model) not in {model_alias(m["id"]) for m in api("/models")["data"]}:
+                raise RuntimeError(f"Downloaded model not found: {model}")
+            report(model, "INSTALLED")
+
+    # Two configured models do not mean two resident models. Only load one at a time.
+    for model in selected:
+        match = stored_config(model, args.context, flags)
+        if match is True and not args.verify:
+            report(model + " stored runtime", "UNCHANGED")
+            report(model + " smoke test", "SKIPPED", "use --verify to repeat")
+            continue
+        if match is None:
+            report(model + " stored runtime", "UNVERIFIED", "readback unavailable; reapplying")
+        for active_model in selected:
+            unload(active_model)
+        if loaded_models():
+            raise RuntimeError("Another model is loaded; stop all clients and retry")
+        try:
+            if match is not True:
+                docker("configure", "--context-size", str(args.context), model, "--", *flags)
+                report(model + " runtime", "CONFIGURED")
+            smoke_test(model, args.context)
+        finally:
+            # Release the tested model even on a failed smoke test. Never unload unrelated models.
+            unload(model)
+
+    for path, raw, _, desired in profiles:
+        save_settings(raw, desired, path)
+    report("Setup", "COMPLETE", "stored settings and short smoke tests only; full 96K not validated")
     if configure_junie:
         import shlex
-        print("Junie: from an authorized project directory, run:")
-        print(f"  {shlex.quote(binary or 'junie')} --model custom:qwen36-local")
-    print("Short inference is verified, not full-context stability. Monitor Activity Monitor.")
+        for key in keys:
+            print(f"  {shlex.quote(binary or 'junie')} --model custom:{key}-local")
+    print("Close the current agent session and unload its model before switching models.")
+    return 0
 
 if __name__ == "__main__":
     try:
-        main()
+        sys.exit(main())
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
         # Do not dump settings, API bodies or full logs into the terminal.
-        print(f"Setup failed: {exc}", file=sys.stderr)
+        print(f"[FAILED] Setup: {exc}", file=sys.stderr)
+        print("If applying, runner state may already have changed; inspect --check and use --apply with the desired profile.", file=sys.stderr)
         sys.exit(1)
