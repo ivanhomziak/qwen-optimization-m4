@@ -186,6 +186,16 @@ This is separate from the operational `--check`. It reads only selected local ag
 
 `CONFIGURED OFF` means an explicit false in the inspected JSON, not a proven runtime state. Missing or unsupported fields are `UNVERIFIED`, not presumed safe. Project settings, managed settings, CLI flags and environment overrides may take precedence. Check the installed version's documentation. This assessment does not detect all external services or inspect live traffic.
 
+### Reviewable Qwen Code privacy configuration
+
+The file [config/qwen-privacy.example.json](config/qwen-privacy.example.json) is a JSON fragment for a personal or explicitly approved test environment whose policy permits opting out of optional vendor statistics and diagnostic logging. It is not a full settings file and is not automatically applied by setup.
+
+For an authorized deployment, the administrator should review the fragment against the installed agent version and existing configuration, then merge the approved fields into `~/.qwen/settings.json` through the organization's configuration management. Preserve unrelated model profiles, security settings, permissions, and required corporate logging. In particular, do not disable OpenTelemetry if it is required for organizational audit. Restart the agent and use `python3 setup.py --security-check --agent qwen` to inspect the stored values.
+
+The fragment does not prevent network access, eliminate local session records, guarantee that no data is sent, or override managed configuration. Verify helper models (including compaction, advisor, vision, and fallback routes when supported), provider settings, MCP, extensions, hooks, and actual egress separately. A configured loopback main model is not evidence that every helper call stays local.
+
+Junie has a separate documented anonymous-statistics CLI option, not a model-profile JSON field. Its approved value must be selected by the administrator. Docker Desktop analytics and Graphify/SpecKit external integrations are also controlled separately. Do not copy Qwen Code fields into Junie profiles. Required security monitoring, EDR, DLP, audit, and security updates must remain intact.
+
 ### Required controls for financial or regulated environments
 
 - Obtain written organizational approval for the specific agent, version, model, data classification and use case before processing nonpublic code.
