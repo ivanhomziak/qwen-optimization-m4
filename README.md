@@ -161,6 +161,45 @@ open -a "Activity Monitor"
 
 Test progressively larger approved synthetic prompts or representative tasks. Observe Memory Pressure, swap activity, latency, context errors and tool-call reliability. Qwen3.8 96K may be too demanding for 32 GiB; do not assume both profiles can run simultaneously or that configured capacity means stable inference.
 
+## Security and privacy review
+
+Run the static assessment before using either agent with sensitive repositories:
+
+```bash
+python3 setup.py --security-check
+python3 setup.py --security-check --agent qwen
+python3 setup.py --security-check --agent junie
+```
+
+This is separate from the operational `--check`. It reads only selected local agent profiles, does not run agent executables, load models, access the network, read credential stores or session logs, or modify settings. It reports categories, not configuration values, tokens, endpoint URLs, prompts, or source code. The command intentionally exits 2 (review required), even when all inspected fields look appropriate: static configuration cannot establish effective policy or prove absence of unauthorized data egress.
+
+| Control | Assessment |
+| --- | --- |
+| Qwen Code product usage statistics | Reports explicit boolean setting or unverified |
+| Qwen Code OpenTelemetry | Reports explicit boolean setting or unverified |
+| Prompt / sensitive span logging | Reports explicit boolean settings or unverified |
+| OpenAI API debug logging | Reports explicit boolean setting or unverified |
+| Selected Qwen Code and Junie model endpoints | Checks exact expected loopback endpoint and model profile identity |
+| Qwen Code user-level MCP declarations and tool permissions | Flags for review; does not determine effective permissions |
+| Junie effective statistics sharing, MCP, approval policy | Unverified; administrator review |
+| Docker Desktop analytics, extensions, updates, logs, network egress | Requires separate administrator review |
+
+`CONFIGURED OFF` means an explicit false in the inspected JSON, not a proven runtime state. Missing or unsupported fields are `UNVERIFIED`, not presumed safe. Project settings, managed settings, CLI flags and environment overrides may take precedence. Check the installed version's documentation. This assessment does not detect all external services or inspect live traffic.
+
+### Required controls for financial or regulated environments
+
+- Obtain written organizational approval for the specific agent, version, model, data classification and use case before processing nonpublic code.
+- Have the security team review optional vendor analytics and sensitive-content logging separately from mandatory corporate audit. Apply only administrator-approved settings through the organization's configuration management.
+- Enforce approved provider and MCP allowlists, network egress policy, filesystem isolation, least privilege and human approval externally. Loopback inference alone is insufficient.
+- Do not expose production credentials, customer data, payment systems, production databases or unrestricted infrastructure tools to the agent.
+- Review dependencies, installer provenance, extensions, updates, session storage and retention. Use approved synthetic data for validation and verify actual egress through authorized security testing.
+- Preserve corporate EDR, DLP, audit, monitoring, managed policies and security updates. Never bypass these controls.
+- Treat generated output as untrusted until reviewed and verified by approved deterministic checks.
+
+Neither `--install` nor `--apply` changes the telemetry or monitoring controls. This repository does not certify DORA compliance or guarantee zero egress. It is not a substitute for organizational risk assessment.
+
+References: [Qwen Code settings](https://qwenlm.github.io/qwen-code-docs/en/users/configuration/settings/), [Junie CLI reference](https://junie.jetbrains.com/docs/parameters.html).
+
 ## Recovery
 
 Close all clients first. Use the same context on the runner and both agent profiles for each model.
@@ -192,4 +231,4 @@ If installation or smoke tests fail, runner configuration may already have chang
 - [Qwen Code settings](https://qwenlm.github.io/qwen-code-docs/en/users/configuration/settings/)
 - [Junie custom models](https://junie.jetbrains.com/docs/custom-llm-models.html)
 
-Validation: built-in self-tests cover configuration merging, both model profiles, stored runtime matching, installer command selection with mocks, CLI status, launch command construction, and temporary-file backup/concurrent-change detection. Physical MacBook Air M4 installation/inference, agent tool calling and full 96K stress testing are still required.
+Validation: built-in self-tests cover configuration merging, both model profiles, stored runtime matching, installer command selection with mocks, CLI status, launch command construction, static privacy-field and endpoint validation, and temporary-file backup/concurrent-change detection. Physical MacBook Air M4 installation/inference, agent tool calling and full 96K stress testing are still required.
