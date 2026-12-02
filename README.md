@@ -1,6 +1,6 @@
 # Qwen optimization — MacBook Air M4
 
-Install and configure local Qwen3.6 and Qwen3.8 coding-agent profiles on Apple Silicon with Docker Desktop Model Runner (native llama.cpp/Metal), standalone Junie CLI, and optional Qwen Code in JetBrains Air.
+Install and configure local Qwen3.6 and Qwen3.8 coding-agent profiles on Apple Silicon with Docker Desktop Model Runner (native llama.cpp/Metal), standalone Junie CLI and standalone Qwen Code CLI (also usable with compatible IDE integrations).
 
 **Both models default to 96K (98,304 tokens).** This is an experimental profile on 32 GiB unified memory, especially for dense Qwen3.8. The models are alternatives, not concurrent inference workers. A short inference does not prove full-context stability. Use only in environments authorized for local AI processing.
 
@@ -9,10 +9,10 @@ Install and configure local Qwen3.6 and Qwen3.8 coding-agent profiles on Apple S
 - Apple Silicon macOS, 32 GiB or more for 96K, Python 3.9+.
 - Docker Desktop already installed and running, with Model Runner and authorized host TCP access on loopback port 12434 enabled.
 - Local Docker context `desktop-linux`. No remote Docker/Model Runner overrides.
-- Internet access for the official JetBrains CLI installer and Docker model registry if components are missing. Allow adequate free disk space for both model downloads.
+- Authorized internet access for the official Junie/Qwen Code installers and Docker model registry if components are missing. Allow adequate free disk space for both model downloads. The Qwen Code standalone installer bundles Node.js, so Homebrew and a separate Node.js installation are not required.
 - Close IntelliJ IDEA, Air, Junie, Qwen Code and other inference clients before applying configuration. Stop unrelated loaded models manually. Do not send corporate data to an unapproved agent or endpoint.
 
-No sudo, system memory tuning, security changes or container deletion are performed. Qwen Code's executable is not installed; its user settings are optional.
+No sudo, system memory tuning, security-policy changes or container deletion are performed by setup. Official installers can update the user shell PATH. Installation uses the current upstream standalone release rather than a pinned version; existing CLI installations are reused and not upgraded.
 
 ## Quick start
 
@@ -26,11 +26,17 @@ python3 setup.py --install
 
 The repository is private; authenticate to GitHub first. For an existing checkout, run `git pull --ff-only`.
 
-`--install` installs Junie CLI only if missing, downloads missing selected models, configures runtime parameters, performs short local inference tests when runtime configuration needs changing, and updates the selected agent profiles. Existing installed components are reused. The two models are tested sequentially and unloaded after their tests. If the stored runtime configuration already matches, it is not reapplied and the smoke test is skipped unless `--verify` is requested.
+`--install` installs selected agent CLIs (Junie and Qwen Code by default) only if missing, downloads missing selected models, configures runtime parameters, performs short local inference tests when runtime configuration needs changing, and updates the selected agent profiles. Existing installed components are reused. The two models are tested sequentially and unloaded after their tests. If the stored runtime configuration already matches, it is not reapplied and the smoke test is skipped unless `--verify` is requested.
 
 ```bash
 # Standalone Junie only, with both models
 python3 setup.py --install --agent junie
+
+# Standalone Qwen Code only, with both models
+python3 setup.py --install --agent qwen
+
+# Verify Qwen Code executable and both stored model profiles
+python3 setup.py --check --agent qwen
 
 # Install/configure just one model
 python3 setup.py --install --model qwen36
@@ -49,7 +55,7 @@ python3 setup.py --check
 python3 setup.py
 ```
 
-Use `--apply --pull` to permit missing model downloads without installing Junie. `--check` does not load models, run inference, install packages, or write configuration files. It reports UNVERIFIED when stored runtime readback is unavailable; this is not evidence that the runner is misconfigured. It returns nonzero for missing, mismatched, or unverifiable requirements. A failing prerequisite stops the check.
+Use `--apply --pull` to permit missing model downloads without installing agent executables. `--check` verifies selected CLI executables via `--version`; a missing or unusable executable returns nonzero. `--apply` only writes profiles, and reports a missing CLI rather than installing it. `--check` does not load models, run inference, install packages, or write configuration files. It reports UNVERIFIED when stored runtime readback is unavailable; this is not evidence that the runner is misconfigured. It returns nonzero for missing, mismatched, or unverifiable requirements. A failing prerequisite stops the check.
 
 ## Configuration
 
@@ -81,6 +87,30 @@ Junie profiles are stored at `$JUNIE_HOME/models/qwen36-local.json` and `$JUNIE_
 Qwen Code settings are written to `~/.qwen/settings.json` with `contextWindowSize: 98304` for both selected models, the local API base and AGENTS.md as a context filename. The compaction option requires a compatible agent version. Project or managed settings may override user configuration.
 
 ## Start and switch models
+
+### Qwen Code CLI
+
+From the root of an authorized project, with Docker Desktop running and Junie/other inference clients closed:
+
+```bash
+DMR_API_KEY=not-needed qwen --auth-type openai --model docker.io/ai/qwen3.6:35b-a3b-q4_K_M
+```
+
+To switch to Qwen3.8, close Qwen Code first and unload the previous model if it is still resident:
+
+```bash
+docker model ps
+docker model unload ai/qwen3.6:35b-a3b-q4_K_M
+DMR_API_KEY=not-needed qwen --auth-type openai --model docker.io/ai/qwen3.8:latest
+```
+
+Before switching back, close the agent and unload `ai/qwen3.8:latest` if still resident. Only one inference sequence is configured per model; this does not globally prevent two different models from being loaded. Keep one agent/model active at a time.
+
+If `qwen` is not on PATH, use the absolute executable path printed by setup (the official standalone shim defaults to `~/.local/bin/qwen`), or restart the terminal. The placeholder API key is only for the local Docker endpoint; no cloud account is required for local inference. On first run verify the selected model and endpoint and follow normal project-trust and permission prompts. Project/managed settings can override user settings. Do not select an unapproved provider or change managed policies.
+
+Try a synthetic prompt, `Reply with OK. Do not use any tools.`, then check `docker model ps` and `/stats` in the agent. `/compress` requests manual compaction; the 65% automatic threshold is a target, not a hard runtime limit. The setup checks the CLI version and stored settings; the optional Docker smoke test does not exercise Qwen Code's agent loop.
+
+### Junie CLI
 
 From the root of an authorized project, with Docker Desktop running:
 
@@ -115,6 +145,7 @@ Example status output (illustrative, not a measured result):
 [ALREADY INSTALLED] ai/qwen3.6:35b-a3b-q4_K_M
 [ALREADY INSTALLED] ai/qwen3.8:latest
 [ALREADY INSTALLED] Junie CLI
+[ALREADY INSTALLED] Qwen Code CLI
 [UNCHANGED] ai/qwen3.6:35b-a3b-q4_K_M stored runtime
 [SKIPPED] ai/qwen3.6:35b-a3b-q4_K_M smoke test — use --verify to repeat
 [CONFIGURED] ai/qwen3.8:latest runtime
@@ -157,7 +188,8 @@ If installation or smoke tests fail, runner configuration may already have chang
 - [Docker Model Runner configuration](https://docs.docker.com/ai/model-runner/configuration/)
 - [Docker Model Runner configure show implementation](https://github.com/docker/model-runner/blob/main/cmd/cli/commands/configure_show.go)
 - [Qwen3.8 Docker model](https://hub.docker.com/r/ai/qwen3.8)
+- [Qwen Code official installation](https://github.com/QwenLM/qwen-code/blob/main/docs/users/quickstart.md)
 - [Qwen Code settings](https://qwenlm.github.io/qwen-code-docs/en/users/configuration/settings/)
 - [Junie custom models](https://junie.jetbrains.com/docs/custom-llm-models.html)
 
-Validation: built-in self-tests cover configuration merging, both model profiles, stored runtime matching and temporary-file backup/concurrent-change detection. Physical MacBook Air M4 inference, Junie tool calling and full 96K stress testing are still required.
+Validation: built-in self-tests cover configuration merging, both model profiles, stored runtime matching, installer command selection with mocks, CLI status, launch command construction, and temporary-file backup/concurrent-change detection. Physical MacBook Air M4 installation/inference, agent tool calling and full 96K stress testing are still required.
