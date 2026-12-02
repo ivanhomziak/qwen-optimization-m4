@@ -232,19 +232,51 @@ def stored_config(model, context, flags):
     except (OSError, ValueError):
         return None
 
-def loaded_models():
-    result = docker("ps").stdout
+def parse_ps_json(rows):
+    # Docker's Go API may encode an empty slice as null.
+    if rows is None:
+        return []
+    if not isinstance(rows, list):
+        raise ValueError("Unexpected running-model API response")
     names = []
-    for line in result.splitlines():
-        # docker model ps emits a table; accept known registry names only.
-        line = line.strip()
-        if not line or line.upper().startswith("MODEL NAME"):
+    for row in rows:
+        if not isinstance(row, dict):
+            raise ValueError("Unexpected running-model API entry")
+        name = row.get("model_name")
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("Missing model name in running-model API")
+        names.append(name.strip())
+    return names
+
+def parse_ps_table(output):
+    """Recognize known CLI output; fail closed on unknown nonempty rows."""
+    names = []
+    for line in output.splitlines():
+        line = re.sub(r"\x1b\[[0-9;]*m", "", line).strip()
+        if not line:
             continue
-        name = line.split()[0]
-        if "/" not in name:
+        if re.fullmatch(r"[+\-|=:\s┌┐└┘├┤┬┴┼─│]+", line):
+            continue
+        line = line.strip("|│ ").strip()
+        normalized = " ".join(line.upper().replace("|", " ").replace("│", " ").split())
+        if re.fullmatch(r"NO (?:RUNNING MODELS|MODELS (?:ARE )?RUNNING|ACTIVE MODELS)\.?", normalized):
+            continue
+        if re.match(r"^(?:MODEL NAME|MODEL|NAME)\s+(?:BACKEND|MODE|STATUS|ID|SIZE|CONTEXT|UNTIL|LAST USED)\b", normalized):
+            continue
+        name = re.split(r"[\s|│]+", line)[0]
+        if "/" not in name and not re.fullmatch(r"(?:sha256:)?[0-9a-f]{12,64}", name):
             raise RuntimeError("Unrecognized docker model ps output; inspect manually")
         names.append(name)
     return names
+
+def loaded_models():
+    # Use the same structured /engines/ps API as the upstream Docker CLI.
+    # Older Desktop versions may not expose it through host TCP.
+    try:
+        rows = api("/ps", base="http://127.0.0.1:12434/engines")
+        return parse_ps_json(rows)
+    except (OSError, ValueError):
+        return parse_ps_table(docker("ps").stdout)
 
 def unload(model):
     names = loaded_models()
@@ -338,7 +370,28 @@ def self_test():
             pass
         else:
             raise AssertionError("Concurrent change was not detected")
-    print("Configuration and temporary-file self-tests passed (no Docker or user settings writes).")
+    assert parse_ps_json(None) == []
+    assert parse_ps_json([]) == []
+    assert parse_ps_json([{"model_name": MODEL, "backend_name": "llama.cpp"}]) == [MODEL]
+    try:
+        parse_ps_json([{"backend_name": "llama.cpp"}])
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Invalid running-model API entry was accepted")
+    assert parse_ps_table("") == []
+    assert parse_ps_table("No models running.\n") == []
+    assert parse_ps_table("No running models\n") == []
+    assert parse_ps_table("MODEL NAME  BACKEND  MODE  UNTIL\n") == []
+    assert parse_ps_table("MODEL  BACKEND  MODE  UNTIL\n" + MODEL + "  llama.cpp completion 5m\n") == [MODEL]
+    assert parse_ps_table("| MODEL NAME | BACKEND | MODE |\n| " + MODEL + " | llama.cpp | completion |\n") == [MODEL]
+    try:
+        parse_ps_table("unexpected error\n")
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("Unknown ps output was accepted")
+    print("Configuration, running-model parser and temporary-file self-tests passed (no Docker or user settings writes).")
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -438,17 +491,26 @@ def main():
             matches = raw is not None and original == desired
             report(str(path), "UNCHANGED" if matches else "NEEDS CONFIGURATION")
             ready = ready and matches
-        report("Runtime inference", "SKIPPED", "read-only check; no model loaded")
+        report("Runtime inference", "SKIPPED", "read-only check; no model load requested")
         return 0 if ready else 1
 
     # Preflight all files before any model/config mutations.
     missing = [m for m in selected if model_alias(m) not in model_ids]
     if missing and not (args.install or args.pull):
         raise RuntimeError("Models missing; use --install or --apply --pull")
-    active = loaded_models()
-    allowed = {model_alias(m) for m in selected}
-    if any(model_alias(n) not in allowed for n in active):
-        raise RuntimeError("Other models are loaded; stop them manually before setup")
+    # A config-only run must not depend on parsing the running-model list.
+    # Read back runtime settings first; only check active models if a test or
+    # runner mutation will actually be performed.
+    runtime_matches = {model: stored_config(model, args.context, flags)
+                       if model not in missing else False for model in selected}
+    needs_runner_work = args.verify or any(match is not True for match in runtime_matches.values())
+    if needs_runner_work:
+        active = loaded_models()
+        allowed = {model_alias(m) for m in selected}
+        if any(model_alias(n) not in allowed for n in active):
+            raise RuntimeError("Other models are loaded; stop them manually before setup")
+    else:
+        report("Running-model inspection", "SKIPPED", "stored runtime configuration already matches")
     if configure_junie:
         if args.install:
             binary = ensure_junie()
@@ -469,7 +531,7 @@ def main():
 
     # Two configured models do not mean two resident models. Only load one at a time.
     for model in selected:
-        match = stored_config(model, args.context, flags)
+        match = runtime_matches[model]
         if match is True and not args.verify:
             report(model + " stored runtime", "UNCHANGED")
             report(model + " smoke test", "SKIPPED", "use --verify to repeat")
