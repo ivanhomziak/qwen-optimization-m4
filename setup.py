@@ -472,6 +472,126 @@ def self_test():
     assert both["context"]["autoCompactThreshold"] == 0.65
     print("Configuration, parser, installer-mock and temporary-file self-tests passed (no downloads, Docker or user settings writes).")
 
+# Static privacy review only. Never change monitoring or security controls.
+PRIVACY_FIELDS = (
+    ("privacy", "usageStatisticsEnabled"),
+    ("telemetry", "enabled"),
+    ("telemetry", "logPrompts"),
+    ("telemetry", "includeSensitiveSpanAttributes"),
+    ("model", "enableOpenAILogging"),
+)
+
+def field_state(cfg, section, key):
+    value = cfg.get(section)
+    if value is None:
+        return "UNVERIFIED"
+    if not isinstance(value, dict):
+        return "UNVERIFIED"
+    value = value.get(key)
+    if value is False:
+        return "CONFIGURED OFF"
+    if value is True:
+        return "CONFIGURED ON"
+    return "UNVERIFIED"
+
+def local_endpoint(value, expected):
+    # Strict equality: no redirects, credentials, query strings, or alternate hosts.
+    return isinstance(value, str) and value == expected
+
+def qwen_security_findings(cfg, keys):
+    rows = [("Qwen Code " + ".".join((section, key)),
+             field_state(cfg, section, key))
+            for section, key in PRIVACY_FIELDS]
+    providers = cfg.get("modelProviders")
+    entries = providers.get("openai") if isinstance(providers, dict) else None
+    for key in keys:
+        model = MODELS[key][0]
+        matches = [entry for entry in entries
+                   if isinstance(entry, dict) and entry.get("id") == "docker.io/" + model
+                   ] if isinstance(entries, list) else []
+        valid = len(matches) == 1 and local_endpoint(matches[0].get("baseUrl"), BASE)
+        rows.append((key + " Qwen Code endpoint",
+                     "LOCAL CONFIGURED" if valid else "REVIEW REQUIRED"))
+    mcp = cfg.get("mcpServers")
+    rows.append(("Qwen Code user MCP configuration",
+                 "NONE DECLARED" if mcp == {} else
+                 "REVIEW REQUIRED" if isinstance(mcp, dict) else "UNVERIFIED"))
+    tools_cfg = cfg.get("tools")
+    # Report the presence of configuration, not an effective permission verdict.
+    rows.append(("Qwen Code tool permissions",
+                 "REVIEW REQUIRED" if isinstance(tools_cfg, dict) else "UNVERIFIED"))
+    return rows
+
+def junie_security_findings(cfg, key):
+    valid = (local_endpoint(cfg.get("baseUrl"), BASE + "/chat/completions")
+             and cfg.get("id") == "docker.io/" + MODELS[key][0]
+             and cfg.get("apiType") == "OpenAICompletion"
+             and not any(name in cfg for name in ("primaryModel", "fasterModel")))
+    return [(key + " Junie endpoint", "LOCAL CONFIGURED" if valid else "REVIEW REQUIRED")]
+
+def security_check(keys, agent):
+    # Only read selected local profile files; no CLI launches, network calls,
+    # credential stores, session logs, repository sources or settings writes.
+    rows = []
+    def inspect(path, label, check):
+        try:
+            raw, cfg = read_settings(path)
+            if raw is None:
+                rows.append((label, "MISSING"))
+            else:
+                rows.extend(check(cfg))
+        except (OSError, ValueError, RuntimeError):
+            # Do not expose paths, raw configuration or exception contents.
+            rows.append((label, "UNVERIFIED"))
+
+    if agent in ("both", "qwen"):
+        inspect(SETTINGS, "Qwen Code user settings",
+                lambda cfg: qwen_security_findings(cfg, keys))
+    if agent in ("both", "junie"):
+        for key in keys:
+            inspect(junie_path(key), key + " Junie profile",
+                    lambda cfg, key=key: junie_security_findings(cfg, key))
+        rows.append(("Junie effective statistics sharing", "UNVERIFIED"))
+        rows.append(("Junie MCP and approval policy", "UNVERIFIED"))
+    rows.extend([
+        ("Effective settings / project and managed overrides", "UNVERIFIED"),
+        ("Agent extensions and automatic updates", "REVIEW REQUIRED"),
+        ("Docker Desktop analytics policy", "UNVERIFIED"),
+        ("Session logs and sensitive-data retention", "UNVERIFIED"),
+        ("Network egress / MCP allowlist / sandbox enforcement", "UNVERIFIED"),
+        ("Corporate authorization / audit / EDR / DLP", "UNVERIFIED"),
+    ])
+    for label, state in rows:
+        report(label, state)
+    report("Security assessment", "REVIEW REQUIRED",
+           "Static observations only; no policy compliance or zero-egress guarantee. "
+           "Obtain security-team approval before processing confidential code.")
+    return 2
+
+def security_self_test():
+    sample = combined_profile({}, DEFAULT_CONTEXT, list(MODELS))
+    sample["privacy"] = {"usageStatisticsEnabled": False}
+    sample["telemetry"] = {"enabled": True, "logPrompts": "false"}
+    sample["mcpServers"] = {}
+    rows = dict(qwen_security_findings(sample, list(MODELS)))
+    assert rows["Qwen Code privacy.usageStatisticsEnabled"] == "CONFIGURED OFF"
+    assert rows["Qwen Code telemetry.enabled"] == "CONFIGURED ON"
+    assert rows["Qwen Code telemetry.logPrompts"] == "UNVERIFIED"
+    assert rows["Qwen Code telemetry.includeSensitiveSpanAttributes"] == "UNVERIFIED"
+    assert rows["qwen36 Qwen Code endpoint"] == "LOCAL CONFIGURED"
+    assert rows["qwen38 Qwen Code endpoint"] == "LOCAL CONFIGURED"
+    assert rows["Qwen Code user MCP configuration"] == "NONE DECLARED"
+    sample["modelProviders"]["openai"][0]["baseUrl"] = BASE + "?secret=not-for-output"
+    rows = dict(qwen_security_findings(sample, ["qwen36"]))
+    assert rows["qwen36 Qwen Code endpoint"] == "REVIEW REQUIRED"
+    assert "secret" not in repr(rows)
+    assert field_state({"privacy": []}, "privacy", "usageStatisticsEnabled") == "UNVERIFIED"
+    for key in MODELS:
+        profile = junie_profile(DEFAULT_CONTEXT, key)
+        assert junie_security_findings(profile, key)[0][1] == "LOCAL CONFIGURED"
+        profile["fasterModel"] = {}
+        assert junie_security_findings(profile, key)[0][1] == "REVIEW REQUIRED"
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
@@ -479,6 +599,7 @@ def main():
     mode.add_argument("--self-test", action="store_true", help="test configuration and temporary files")
     mode.add_argument("--install", action="store_true", help="install selected agent CLIs and models if missing")
     mode.add_argument("--check", action="store_true", help="read-only diagnostics; nonzero if not fully configured")
+    mode.add_argument("--security-check", action="store_true", help="read-only static privacy review; exit 2 pending security approval")
     parser.add_argument("--context", type=int, choices=[32768, 49152, 65536, 98304],
                         default=DEFAULT_CONTEXT)
     parser.add_argument("--model", choices=["both", "qwen36", "qwen38"], default="both")
@@ -489,7 +610,14 @@ def main():
     args = parser.parse_args()
     if args.self_test:
         self_test()
+        security_self_test()
+        print("Static security-review self-tests passed.")
         return
+    if args.security_check:
+        if args.pull or args.verify or args.q8_cache:
+            parser.error("--security-check cannot download, run inference or configure cache")
+        keys = list(MODELS) if args.model == "both" else [args.model]
+        return security_check(keys, args.agent)
     if args.check and (args.pull or args.verify):
         parser.error("--check cannot download or run inference")
     keys = list(MODELS) if args.model == "both" else [args.model]
@@ -502,7 +630,7 @@ def main():
     for model in selected:
         print("docker model configure --context-size", args.context, model, "--", " ".join(flags))
     if not (args.apply or args.install or args.check):
-        print("Dry run: no changes. Use --check, --install or --apply.")
+        print("Dry run: no changes. Use --check, --security-check, --install or --apply.")
         return
     if sys.version_info < (3, 9):
         raise RuntimeError("Python 3.9 or newer required")
