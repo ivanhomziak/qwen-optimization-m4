@@ -1,0 +1,13 @@
+{
+  "privacy": {
+    "usageStatisticsEnabled": false
+  },
+  "telemetry": {
+    "enabled": false,
+    "logPrompts": false,
+    "includeSensitiveSpanAttributes": false
+  },
+  "model": {
+    "enableOpenAILogging": false
+  }
+}
