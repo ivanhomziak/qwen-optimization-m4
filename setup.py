@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Configure a local Qwen3.6 Docker Model Runner + Qwen Code profile on macOS."""
+"""Install Junie CLI and configure Qwen3.6 on an authorized local macOS runner."""
 import argparse
 import copy
 import datetime
@@ -18,6 +18,9 @@ MODEL = "ai/qwen3.6:35b-a3b-q4_K_M"
 MODEL_ID = "docker.io/" + MODEL
 BASE = "http://127.0.0.1:12434/engines/v1"
 SETTINGS = Path.home() / ".qwen" / "settings.json"
+JUNIE_HOME = Path(os.environ.get("JUNIE_HOME") or str(Path.home() / ".junie")).expanduser().absolute()
+JUNIE_PROFILE = JUNIE_HOME / "models" / "qwen36-local.json"
+JUNIE_INSTALLER = "https://junie.jetbrains.com/install.sh"
 # Never proxy local prompts or follow HTTP redirects.
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs):
@@ -87,41 +90,82 @@ def profile(original, context):
     obj(cfg, "model")["name"] = MODEL_ID
     return cfg
 
-def read_settings():
-    if SETTINGS.is_symlink():
-        raise ValueError("Refusing to replace a symlinked settings.json")
-    raw = SETTINGS.read_bytes() if SETTINGS.exists() else None
+def read_settings(path=SETTINGS):
+    if path.is_symlink():
+        raise ValueError(f"Refusing to replace a symlinked file: {path}")
+    raw = path.read_bytes() if path.exists() else None
     original = json.loads(raw) if raw is not None else {}
     if not isinstance(original, dict):
-        raise ValueError("settings.json must contain a JSON object")
+        raise ValueError(f"{path} must contain a JSON object")
     return raw, original
 
-def save_settings(raw, cfg):
-    current = SETTINGS.read_bytes() if SETTINGS.exists() else None
-    if SETTINGS.is_symlink() or current != raw:
-        raise RuntimeError("settings.json changed during setup; close Qwen Code and retry")
+def save_settings(raw, cfg, path=SETTINGS):
+    current = path.read_bytes() if path.exists() else None
+    if path.is_symlink() or current != raw:
+        raise RuntimeError(f"{path} changed during setup; close agent clients and retry")
     if raw is not None and json.loads(raw) == cfg:
-        print("Qwen Code settings already match; no write needed.")
+        print(f"{path} already matches; no write needed.")
         return
-    SETTINGS.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     backup = None
     if raw is not None:
-        fd, backup = tempfile.mkstemp(prefix="settings.json.backup-", dir=SETTINGS.parent)
+        fd, backup = tempfile.mkstemp(prefix=path.name + ".backup-", dir=path.parent)
         with os.fdopen(fd, "wb") as file:
             file.write(raw)
         print(f"Settings backup: {backup}")
-    fd, temp = tempfile.mkstemp(prefix=".settings-", dir=SETTINGS.parent)
+    fd, temp = tempfile.mkstemp(prefix=".settings-", dir=path.parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as file:
             json.dump(cfg, file, indent=2, ensure_ascii=False)
             file.write("\n")
             file.flush()
             os.fsync(file.fileno())
-        os.replace(temp, SETTINGS)
+        os.replace(temp, path)
     finally:
         if os.path.exists(temp):
             os.unlink(temp)
-    print(f"Updated {SETTINGS}")
+    print(f"Updated {path}")
+
+def junie_profile(context):
+    # Both roles inherit the same endpoint/model; no second model download.
+    # Leave output-token budgeting to Junie rather than overriding its requests.
+    return {
+        "id": MODEL_ID,
+        "displayName": f"Qwen3.6 Local {context // 1024}K",
+        "providerName": "Docker Model Runner",
+        "baseUrl": BASE + "/chat/completions",
+        "apiType": "OpenAICompletion",
+        "maxContextLength": context,
+        "temperature": 0.6,
+        "extraBody": {"top_p": 0.95},
+    }
+
+def find_junie():
+    existing = shutil.which("junie")
+    if existing:
+        return existing
+    candidate = Path.home() / ".local" / "bin" / "junie"
+    if candidate.is_file() and os.access(candidate, os.X_OK):
+        return str(candidate)
+    return None
+
+def ensure_junie():
+    binary = find_junie()
+    if not binary:
+        print("Installing Junie CLI using the official JetBrains installer...", flush=True)
+        with tempfile.TemporaryDirectory(prefix="junie-install-") as directory:
+            installer = str(Path(directory) / "install.sh")
+            subprocess.run(["curl", "--fail", "--silent", "--show-error", "--location",
+                            "--proto", "=https", "--proto-redir", "=https",
+                            "--connect-timeout", "20", "--max-time", "180",
+                            "--output", installer, JUNIE_INSTALLER], check=True, timeout=190)
+            subprocess.run(["/bin/bash", installer], check=True, timeout=900)
+        binary = find_junie()
+        if not binary:
+            raise RuntimeError("Junie installer completed but executable was not found; inspect installer output")
+    version = run(binary, "--version", timeout=60)
+    print("Junie CLI:", (version.stdout or version.stderr).strip())
+    return binary
 
 def self_test():
     original = {"env": {"KEEP": "yes"}, "context": {"fileName": "QWEN.md"},
@@ -141,31 +185,63 @@ def self_test():
     assert profile(result, 98304) == result
     assert original["context"]["fileName"] == "QWEN.md"
     assert profile({}, 65536)["model"]["name"] == MODEL_ID
-    print("Configuration self-test passed (no Docker or file writes).")
+    for context in (32768, 49152, 65536, 98304):
+        j = junie_profile(context)
+        assert j["id"] == MODEL_ID
+        assert j["baseUrl"] == BASE + "/chat/completions"
+        assert j["apiType"] == "OpenAICompletion"
+        assert j["maxContextLength"] == context
+        assert "apiKey" not in j
+        assert "primaryModel" not in j and "fasterModel" not in j
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "profile.json"
+        save_settings(None, junie_profile(65536), path)
+        raw, value = read_settings(path)
+        assert value == junie_profile(65536)
+        save_settings(raw, value, path)
+        assert not list(path.parent.glob("profile.json.backup-*"))
+        save_settings(raw, junie_profile(98304), path)
+        assert len(list(path.parent.glob("profile.json.backup-*"))) == 1
+        assert read_settings(path)[1] == junie_profile(98304)
+        try:
+            save_settings(raw, value, path)
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("Concurrent change was not detected")
+    print("Configuration and temporary-file self-tests passed (no Docker or user settings writes).")
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--apply", action="store_true", help="apply after closing all agent sessions")
-    mode.add_argument("--self-test", action="store_true", help="test pure configuration merge")
+    mode.add_argument("--self-test", action="store_true", help="test configuration and temporary files")
+    mode.add_argument("--install", action="store_true", help="install Junie CLI if missing, pull model if missing, and apply")
     parser.add_argument("--context", type=int, choices=[32768, 49152, 65536, 98304],
                         default=98304)
     parser.add_argument("--pull", action="store_true", help="download model if missing")
+    parser.add_argument("--agent", choices=["both", "junie", "qwen"], default="both",
+                        help="configure both agent profiles (default), Junie only, or Qwen Code only")
     parser.add_argument("--q8-cache", action="store_true",
                         help="experimental quantized K/V cache with flash attention")
     args = parser.parse_args()
     if args.self_test:
         self_test()
         return
+    configure_junie = args.agent in ("both", "junie")
+    configure_qwen = args.agent in ("both", "qwen")
     flags = ["--parallel", "1"]
     if args.q8_cache:
         flags += ["--flash-attn", "on", "--cache-type-k", "q8_0", "--cache-type-v", "q8_0"]
     command = ["--context-size", str(args.context), MODEL, "--", *flags]
-    print("Target: Docker Desktop / native llama.cpp Metal / Qwen Code")
+    print("Target: Docker Desktop / native llama.cpp Metal")
     print("docker model configure " + " ".join(command))
-    print(f"Qwen Code: {SETTINGS}; context={args.context}; compaction=0.65; output=4096")
-    if not args.apply:
-        print("Dry run: no changes. Close IntelliJ/Air and other model clients, then use --apply.")
+    if configure_qwen:
+        print(f"Qwen Code: {SETTINGS}; context={args.context}; compaction=0.65; output=4096")
+    if configure_junie:
+        print(f"Junie: {JUNIE_PROFILE}; context={args.context}; model=custom:qwen36-local")
+    if not (args.apply or args.install):
+        print("Dry run: no changes. Close model clients, then use --install or --apply.")
         return
     if platform.system() != "Darwin" or platform.machine() != "arm64":
         raise RuntimeError("Run on Apple Silicon macOS")
@@ -185,8 +261,12 @@ def main():
         raise RuntimeError("96K profile targets a 32 GiB or larger Mac; choose 64K or less")
     if args.context == 98304:
         print("WARNING: 96K is experimental on 32 GiB. Monitor memory pressure and swap.")
-    raw, original = read_settings()
-    cfg = profile(original, args.context)
+    if configure_qwen:
+        raw, original = read_settings()
+        cfg = profile(original, args.context)
+    if configure_junie:
+        junie_raw, _ = read_settings(JUNIE_PROFILE)
+        junie_cfg = junie_profile(args.context)
     status = docker("status").stdout
     if not re.search(r"llama\.cpp\s+Running", status, re.I):
         raise RuntimeError("Native llama.cpp runner not reported running; inspect docker model status")
@@ -195,12 +275,17 @@ def main():
     except Exception as exc:
         raise RuntimeError("Enable Docker Desktop Model Runner TCP support on port 12434") from exc
     if not any(m.get("id") == MODEL_ID for m in models):
-        if not args.pull:
-            raise RuntimeError(f"Model missing; rerun with --apply --pull ({MODEL})")
+        if not (args.pull or args.install):
+            raise RuntimeError(f"Model missing; rerun with --install or --apply --pull ({MODEL})")
         print("Downloading model (large transfer)...", flush=True)
         docker("pull", MODEL, timeout=7200)
         if not any(m.get("id") == MODEL_ID for m in api("/models")["data"]):
             raise RuntimeError("Downloaded model ID does not match expected API model ID")
+    binary = None
+    if configure_junie:
+        binary = ensure_junie() if args.install else find_junie()
+        if not binary:
+            print("Junie CLI is not installed; profile will be written. Use --install to install it.")
     print("Currently loaded models (other models are not stopped):")
     print(docker("ps").stdout.strip())
     print("Unloading target model; all target clients must be closed.", flush=True)
@@ -232,14 +317,23 @@ def main():
         if len(actual) <= len(prior) or actual[-1] != ("1", str(args.context)):
             raise RuntimeError("Fresh n_slots=1 / n_ctx_slot confirmation not found; inspect runner logs")
         print(f"Confirmed n_slots=1, n_ctx_slot={args.context}")
-        save_settings(raw, cfg)
+        if configure_qwen:
+            save_settings(raw, cfg)
+        if configure_junie:
+            save_settings(junie_raw, junie_cfg, JUNIE_PROFILE)
     except Exception:
-        print("Runner may have changed; Qwen settings are not intentionally changed before validation.",
+        print("Runner or agent settings may have changed; inspect backups and reapply a known profile.",
               file=sys.stderr)
         print("To return to 64K, close clients and rerun with --apply --context 65536.",
               file=sys.stderr)
         raise
-    print("Setup complete. Restart IntelliJ IDEA, start a new Air / Qwen Code session.")
+    print("Setup complete.")
+    if configure_qwen:
+        print("Qwen Code: restart the agent before use (IDE only if using Air).")
+    if configure_junie:
+        import shlex
+        print("Junie: from an authorized project directory, run:")
+        print(f"  {shlex.quote(binary or 'junie')} --model custom:qwen36-local")
     print("Short inference is verified, not full-context stability. Monitor Activity Monitor.")
 
 if __name__ == "__main__":
