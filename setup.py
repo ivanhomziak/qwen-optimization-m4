@@ -246,7 +246,7 @@ def report_qwen_status(binary):
     except (OSError, subprocess.SubprocessError):
         report("Qwen Code CLI", "FAILED", "version check failed")
         return False
-    report("Qwen Code CLI", "ALREADY INSTALLED", (version.stdout or version.stderr).strip())
+    report("Qwen Code CLI", "PASSED", (version.stdout or version.stderr).strip())
     return True
 
 def report(component, state, detail=""):
@@ -831,7 +831,7 @@ def provision_mtp38(args):
             if partial.is_symlink():
                 raise RuntimeError("Refusing symlinked partial download")
             # Leave space for the download, Docker's copy and working storage.
-            if shutil.disk_usage(MTP38_CACHE).free < 40 * 1024**3:
+            if shutil.disk_usage(MTP38_CACHE).free + (partial.stat().st_size if partial.exists() else 0) < 40 * 1024**3:
                 raise RuntimeError("Need at least 40 GiB free for new Qwen3.8 MTP download and packaging")
             report("Qwen3.8 GGUF", "DOWNLOADING", "pinned community artifact; resumable")
             subprocess.run(["curl", "--fail", "--show-error", "--location",
@@ -845,13 +845,13 @@ def provision_mtp38(args):
         else:
             verify_gguf(path, MTP38_SHA256)
             report("GGUF download", "PASSED", "verified cached file")
-    if LOCAL_MTP_MODEL in {model_alias(m["id"]) for m in api("/models")["data"]}:
+    if model_alias(LOCAL_MTP_MODEL) in {model_alias(m["id"]) for m in api("/models")["data"]}:
         report(LOCAL_MTP_MODEL, "PASSED", "already registered; runtime verification follows")
         return
-    if shutil.disk_usage(path.parent).free < path.stat().st_size + 2 * 1024**3:
+    if shutil.disk_usage(Path.home()).free < path.stat().st_size + 2 * 1024**3:
         raise RuntimeError("Insufficient free space for Docker model packaging")
     docker("package", "--gguf", str(path), LOCAL_MTP_MODEL, timeout=3600)
-    if LOCAL_MTP_MODEL not in {model_alias(m["id"]) for m in api("/models")["data"]}:
+    if model_alias(LOCAL_MTP_MODEL) not in {model_alias(m["id"]) for m in api("/models")["data"]}:
         raise RuntimeError("Packaged model not visible in Docker Model Runner")
     report(LOCAL_MTP_MODEL, "INSTALLED", "Docker model package")
 
@@ -867,6 +867,11 @@ def ensure_desktop():
     if not shutil.which("docker"):
         raise RuntimeError("Install Docker Desktop for Apple Silicon from docker.com and accept its license; "
                            "then rerun bootstrap.sh")
+    # Never contact a remote Docker context while bootstrapping.
+    current = run("docker", "context", "show", check=False)
+    if current.returncode or current.stdout.strip() != "desktop-linux":
+        run("open", "-a", "Docker", timeout=30)
+        raise RuntimeError("Complete Docker Desktop onboarding, select desktop-linux, and retry")
     result = run("docker", "info", check=False, timeout=30)
     if result.returncode:
         run("open", "-a", "Docker", timeout=30)
@@ -1038,7 +1043,7 @@ def main():
             if binary:
                 try:
                     version = run(binary, "--version", timeout=60)
-                    report("Junie CLI", "ALREADY INSTALLED", (version.stdout or version.stderr).strip())
+                    report("Junie CLI", "PASSED", (version.stdout or version.stderr).strip())
                 except (OSError, subprocess.SubprocessError):
                     report("Junie CLI", "FAILED", "version check failed")
                     ready = False
