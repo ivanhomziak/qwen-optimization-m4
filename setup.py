@@ -539,7 +539,7 @@ def qwen_security_findings(cfg, keys):
                 additional = True
                 continue
             if any(not isinstance(route, dict) or provider != "openai"
-                   or route.get("id") not in local_ids
+                   or not isinstance(route.get("id"), str) or route.get("id") not in local_ids
                    or not local_endpoint(route.get("baseUrl"), BASE)
                    for route in routes):
                 additional = True
@@ -671,6 +671,9 @@ def security_self_test():
     assert dict(junie_user_security_findings(j))["Junie stored brave mode"] == "CONFIRMATION CONFIGURED"
     extra = combined_profile({}, DEFAULT_CONTEXT, list(MODELS))
     assert dict(qwen_security_findings(extra, list(MODELS)))["Qwen Code additional stored model routes"] == "NO ADDITIONAL DECLARATIONS"
+    extra["modelProviders"]["openai"].append({"id": [], "baseUrl": BASE})
+    assert dict(qwen_security_findings(extra, list(MODELS)))["Qwen Code additional stored model routes"] == "REVIEW REQUIRED"
+    extra["modelProviders"]["openai"].pop()
     extra["modelProviders"]["anthropic"] = [{"id": "test-external"}]
     assert dict(qwen_security_findings(extra, list(MODELS)))["Qwen Code additional stored model routes"] == "REVIEW REQUIRED"
 
