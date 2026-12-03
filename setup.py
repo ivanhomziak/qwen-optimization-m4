@@ -916,6 +916,54 @@ def acquire_setup_lock():
     return fd
 
 
+
+def provisioning_self_test():
+    from unittest.mock import patch
+    from types import SimpleNamespace
+    assert model_alias("docker.io/" + LOCAL_MTP_MODEL) == model_alias(LOCAL_MTP_MODEL)
+    assert re.fullmatch(r"[a-f0-9]{64}", MTP38_SHA256)
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "model.gguf"
+        path.write_bytes(b"GGUFsynthetic")
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        verify_gguf(path, digest)
+        for expected in ("invalid", "0" * 64):
+            try:
+                verify_gguf(path, expected)
+            except RuntimeError:
+                pass
+            else:
+                raise AssertionError("Invalid checksum accepted")
+        invalid = Path(directory) / "invalid.gguf"
+        invalid.write_bytes(b"wrong magic")
+        try:
+            verify_gguf(invalid, hashlib.sha256(invalid.read_bytes()).hexdigest())
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("Invalid GGUF magic accepted")
+        args = SimpleNamespace(mtp_gguf=str(path), mtp_sha256=digest, allow_community_model=False)
+        found = {"data": [{"id": "docker.io/" + LOCAL_MTP_MODEL}]}
+        with patch(__name__ + ".api", return_value=found), patch(__name__ + ".docker") as command:
+            provision_mtp38(args)
+            command.assert_not_called()
+        with patch(__name__ + ".api", side_effect=[{"data": []}, found]), \
+             patch(__name__ + ".docker") as command, \
+             patch("shutil.disk_usage", return_value=SimpleNamespace(free=50 * 1024**3)):
+            provision_mtp38(args)
+            command.assert_called_once_with("package", "--gguf", str(path), LOCAL_MTP_MODEL, timeout=3600)
+        denied = SimpleNamespace(mtp_gguf=None, mtp_sha256=None, allow_community_model=False)
+        with patch(__name__ + ".docker") as command:
+            try:
+                provision_mtp38(denied)
+            except RuntimeError:
+                pass
+            else:
+                raise AssertionError("Unapproved community download permitted")
+            command.assert_not_called()
+    print("MTP provisioning self-tests passed (no downloads or Docker calls).")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
@@ -956,6 +1004,7 @@ def main():
     if args.self_test:
         self_test()
         mtp_self_test()
+        provisioning_self_test()
         security_self_test()
         print("Static security-review self-tests passed.")
         return
