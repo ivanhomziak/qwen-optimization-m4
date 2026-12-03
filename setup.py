@@ -22,6 +22,7 @@ MODELS = {"qwen36": (MODEL, "Qwen3.6"), "qwen38": ("ai/qwen3.8:latest", "Qwen3.8
 DEFAULT_CONTEXT = 98304
 BASE = "http://127.0.0.1:12434/engines/v1"
 SETTINGS = Path.home() / ".qwen" / "settings.json"
+JUNIE_USER_CONFIG = Path.home() / ".junie" / "config.json"
 JUNIE_HOME = Path(os.environ.get("JUNIE_HOME") or str(Path.home() / ".junie")).expanduser().absolute()
 def junie_path(key):
     return JUNIE_HOME / "models" / f"{key}-local.json"
@@ -247,6 +248,23 @@ def combined_profile(original, context, keys):
     primary = "qwen36" if "qwen36" in keys else keys[0]
     cfg["model"]["name"] = "docker.io/" + MODELS[primary][0]
     return cfg
+
+def harden_qwen_config(cfg):
+    """Strengthen user-level execution approvals, not corporate policy."""
+    result = copy.deepcopy(cfg)
+    tools_cfg = obj(result, "tools")
+    # Keep stricter plan mode if explicitly chosen.
+    if tools_cfg.get("approvalMode") != "plan":
+        tools_cfg["approvalMode"] = "default"
+    return result
+
+def harden_junie_config(cfg, keys):
+    """Merge documented user defaults without touching audit or integrations."""
+    result = copy.deepcopy(cfg)
+    primary = "qwen36" if "qwen36" in keys else keys[0]
+    result["model"] = "custom:" + primary + "-local"
+    result["brave"] = False
+    return result
 
 def config_matches(rows, model, context, flags):
     """True: exact stored config; False: known mismatch; None: unknown format."""
@@ -512,14 +530,38 @@ def qwen_security_findings(cfg, keys):
         valid = len(matches) == 1 and local_endpoint(matches[0].get("baseUrl"), BASE)
         rows.append((key + " Qwen Code endpoint",
                      "LOCAL CONFIGURED" if valid else "REVIEW REQUIRED"))
+    # Other model routes are preserved, not silently deleted. Flag them.
+    local_ids = {"docker.io/" + model for model, _ in MODELS.values()}
+    additional = not isinstance(providers, dict)
+    if isinstance(providers, dict):
+        for provider, routes in providers.items():
+            if not isinstance(routes, list):
+                additional = True
+                continue
+            if any(not isinstance(route, dict) or provider != "openai"
+                   or route.get("id") not in local_ids
+                   or not local_endpoint(route.get("baseUrl"), BASE)
+                   for route in routes):
+                additional = True
+    rows.append(("Qwen Code additional stored model routes",
+                 "REVIEW REQUIRED" if additional else "NO ADDITIONAL DECLARATIONS"))
+    model_cfg = cfg.get("model")
+    selected = model_cfg.get("name") if isinstance(model_cfg, dict) else None
+    persisted_url = model_cfg.get("baseUrl") if isinstance(model_cfg, dict) else None
+    rows.append(("Qwen Code stored selected model",
+                 "LOCAL CONFIGURED" if isinstance(selected, str) and selected in local_ids
+                 and (persisted_url is None or local_endpoint(persisted_url, BASE))
+                 else "REVIEW REQUIRED"))
     mcp = cfg.get("mcpServers")
     rows.append(("Qwen Code user MCP configuration",
                  "NONE DECLARED" if mcp == {} else
                  "REVIEW REQUIRED" if isinstance(mcp, dict) else "UNVERIFIED"))
     tools_cfg = cfg.get("tools")
-    # Report the presence of configuration, not an effective permission verdict.
-    rows.append(("Qwen Code tool permissions",
-                 "REVIEW REQUIRED" if isinstance(tools_cfg, dict) else "UNVERIFIED"))
+    approval = tools_cfg.get("approvalMode") if isinstance(tools_cfg, dict) else None
+    rows.append(("Qwen Code stored approval mode",
+                 "CONFIRMATION CONFIGURED" if approval == "default" or approval == "plan"
+                 else "UNVERIFIED" if approval is None else "REVIEW REQUIRED"))
+    rows.append(("Qwen Code effective tool permissions", "UNVERIFIED"))
     return rows
 
 def junie_security_findings(cfg, key):
@@ -528,6 +570,21 @@ def junie_security_findings(cfg, key):
              and cfg.get("apiType") == "OpenAICompletion"
              and not any(name in cfg for name in ("primaryModel", "fasterModel")))
     return [(key + " Junie endpoint", "LOCAL CONFIGURED" if valid else "REVIEW REQUIRED")]
+
+def junie_user_security_findings(cfg):
+    selection = cfg.get("model")
+    local_choices = {"custom:" + key + "-local" for key in MODELS}
+    return [
+        ("Junie stored default model", "LOCAL CONFIGURED"
+         if isinstance(selection, str) and selection in local_choices else "REVIEW REQUIRED"),
+        ("Junie stored brave mode", "CONFIRMATION CONFIGURED"
+         if cfg.get("brave") is False else "UNVERIFIED"
+         if "brave" not in cfg else "REVIEW REQUIRED"),
+        ("Junie additional provider or proxy declarations", "REVIEW REQUIRED"
+         if any(cfg.get(name) for name in ("provider", "byok", "proxies", "model-locations"))
+         else "NO ADDITIONAL DECLARATIONS"),
+        ("Junie built-in helper routes / effective permissions", "UNVERIFIED"),
+    ]
 
 def security_check(keys, agent):
     # Only read selected local profile files; no CLI launches, network calls,
@@ -551,6 +608,7 @@ def security_check(keys, agent):
         for key in keys:
             inspect(junie_path(key), key + " Junie profile",
                     lambda cfg, key=key: junie_security_findings(cfg, key))
+        inspect(JUNIE_USER_CONFIG, "Junie user config", junie_user_security_findings)
         rows.append(("Junie effective statistics sharing", "UNVERIFIED"))
         rows.append(("Junie MCP and approval policy", "UNVERIFIED"))
     rows.extend([
@@ -591,6 +649,30 @@ def security_self_test():
         assert junie_security_findings(profile, key)[0][1] == "LOCAL CONFIGURED"
         profile["fasterModel"] = {}
         assert junie_security_findings(profile, key)[0][1] == "REVIEW REQUIRED"
+    original = {"telemetry": {"enabled": True}, "privacy": {"usageStatisticsEnabled": True},
+                "tools": {"approvalMode": "yolo", "exclude": ["run_shell_command"]},
+                "mcpServers": {"approved": {"command": "approved-tool"}}}
+    hardened = harden_qwen_config(original)
+    assert hardened["tools"]["approvalMode"] == "default"
+    assert hardened["tools"]["exclude"] == original["tools"]["exclude"]
+    for field in ("telemetry", "privacy", "mcpServers"):
+        assert hardened[field] == original[field]
+    assert original["tools"]["approvalMode"] == "yolo"
+    assert harden_qwen_config(hardened) == hardened
+    assert harden_qwen_config({"tools": {"approvalMode": "plan"}})["tools"]["approvalMode"] == "plan"
+    j_original = {"brave": True, "auto-update": True, "hooks": {"sentinel": []},
+                  "mcp-locations": ["approved"], "provider": "approved"}
+    j = harden_junie_config(j_original, list(MODELS))
+    assert j["brave"] is False and j["model"] == "custom:qwen36-local"
+    assert harden_junie_config(j, list(MODELS)) == j
+    for field in ("auto-update", "hooks", "mcp-locations", "provider"):
+        assert j[field] == j_original[field]
+    assert harden_junie_config({}, ["qwen38"])["model"] == "custom:qwen38-local"
+    assert dict(junie_user_security_findings(j))["Junie stored brave mode"] == "CONFIRMATION CONFIGURED"
+    extra = combined_profile({}, DEFAULT_CONTEXT, list(MODELS))
+    assert dict(qwen_security_findings(extra, list(MODELS)))["Qwen Code additional stored model routes"] == "NO ADDITIONAL DECLARATIONS"
+    extra["modelProviders"]["anthropic"] = [{"id": "test-external"}]
+    assert dict(qwen_security_findings(extra, list(MODELS)))["Qwen Code additional stored model routes"] == "REVIEW REQUIRED"
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -607,7 +689,10 @@ def main():
     parser.add_argument("--agent", choices=["both", "junie", "qwen"], default="both")
     parser.add_argument("--q8-cache", action="store_true", help="experimental quantized K/V cache")
     parser.add_argument("--verify", action="store_true", help="repeat short inference even if configured")
+    parser.add_argument("--harden", action="store_true", help="merge safer local model and approval defaults; requires --apply, --install or --check")
     args = parser.parse_args()
+    if args.harden and not (args.apply or args.install or args.check):
+        parser.error("--harden requires --apply, --install or --check")
     if args.self_test:
         self_test()
         security_self_test()
@@ -666,12 +751,20 @@ def main():
     profiles = []
     if configure_qwen:
         raw, original = read_settings()
-        profiles.append((SETTINGS, raw, original, combined_profile(original, args.context, keys)))
+        desired = combined_profile(original, args.context, keys)
+        if args.harden:
+            desired = harden_qwen_config(desired)
+        profiles.append((SETTINGS, raw, original, desired))
     if configure_junie:
         for key in keys:
             path = junie_path(key)
             raw, original = read_settings(path)
             profiles.append((path, raw, original, junie_profile(args.context, key)))
+        if args.harden:
+            if JUNIE_HOME != (Path.home() / ".junie").absolute():
+                raise RuntimeError("Custom JUNIE_HOME: have administrator review config location before hardening")
+            raw, original = read_settings(JUNIE_USER_CONFIG)
+            profiles.append((JUNIE_USER_CONFIG, raw, original, harden_junie_config(original, keys)))
 
     binary = find_junie() if configure_junie else None
     qwen_binary = find_qwen() if configure_qwen else None
@@ -772,6 +865,9 @@ def main():
     for path, raw, _, desired in profiles:
         save_settings(raw, desired, path)
     report("Setup", "COMPLETE", "stored settings and short smoke tests only; full 96K not validated")
+    if args.harden:
+        report("Privacy and security", "REVIEW REQUIRED",
+               "User defaults only; audit and telemetry unchanged; run --security-check")
     if configure_junie:
         for key in keys:
             print(f"  {shlex.quote(binary or 'junie')} --model custom:{key}-local")
