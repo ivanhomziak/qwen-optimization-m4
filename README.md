@@ -65,8 +65,8 @@ Use `--apply --pull` to permit missing model downloads without installing agent 
 | Role | Primary engineering agent | Alternative deep reviewer |
 | Default context | 98,304 | 98,304 |
 | Parallel slots | 1 | 1 |
-| Qwen Code output limit | 4,096 | 4,096 |
-| Qwen Code compaction target | 0.65 | 0.65 |
+| Qwen Code output limit | 8,192 | 8,192 |
+| Qwen Code compaction target | 0.50 | 0.50 |
 | Qwen Code timeout / stream idle | 600,000 ms | 600,000 ms |
 | Qwen Code retries | 1 | 1 |
 | Temperature | 0.6 | 0.6 |
@@ -108,7 +108,32 @@ Before switching back, close the agent and unload `ai/qwen3.8:latest` if still r
 
 If `qwen` is not on PATH, use the absolute executable path printed by setup (the official standalone shim defaults to `~/.local/bin/qwen`), or restart the terminal. The placeholder API key is only for the local Docker endpoint; no cloud account is required for local inference. On first run verify the selected model and endpoint and follow normal project-trust and permission prompts. Project/managed settings can override user settings. Do not select an unapproved provider or change managed policies.
 
-Try a synthetic prompt, `Reply with OK. Do not use any tools.`, then check `docker model ps` and `/stats` in the agent. `/compress` requests manual compaction; the 65% automatic threshold is a target, not a hard runtime limit. The setup checks the CLI version and stored settings; the optional Docker smoke test does not exercise Qwen Code's agent loop.
+Try a synthetic prompt, `Reply with OK. Do not use any tools.`, then check `docker model ps` and `/stats` in the agent. `/compress` requests manual compaction; the 50% automatic threshold is a target, not a hard runtime limit. The setup checks the CLI version and stored settings; the optional Docker smoke test does not exercise Qwen Code's agent loop.
+
+### Resume a Qwen Code session after reconfiguration
+
+In the existing Qwen Code session, use `/compress-fast` if supported by the installed version to trim old tool outputs and thinking blocks without an additional LLM call. This is lossy; important findings and source references should be retained in an approved local checkpoint before discarding detail. Exit normally with `/quit` once the agent has stopped executing tools.
+
+Update this setup checkout separately from the project checkout:
+
+```bash
+git pull --ff-only
+python3 setup.py --self-test
+python3 setup.py --apply --harden
+python3 setup.py --check --harden
+```
+
+Return to exactly the same authorized project directory, branch and working tree, and resume the last saved session:
+
+```bash
+DMR_API_KEY=not-needed qwen --auth-type openai --model docker.io/ai/qwen3.6:35b-a3b-q4_K_M --continue
+```
+
+For Qwen3.8, substitute `docker.io/ai/qwen3.8:latest`. Prefer the original model when resuming. Use `--resume` instead of `--continue` to choose a specific saved session, retaining the explicit local model and provider arguments. Session recording must already be enabled and permitted by local retention policy; do not enable or export it for sensitive code without authorization. Resuming restores saved conversation history, not the live KV cache or interrupted tool execution. It does not roll back file changes. Inspect the working-tree diff and existing test reports before continuing; do not repeat already completed or non-idempotent operations blindly.
+
+The new output budget (8192 tokens) can reduce truncation but leaves less room for prompt/history. The 50% compaction target can reduce late compression failures but is not a hard threshold or guarantee. If restored history is still too large, use `/compress-fast` if available, or start a fresh session with an approved compact checkpoint. Work on one failing test class at a time. Never use full Maven logs or entire graph files as context. Junie retains its native output and compression behavior.
+
+References: [Qwen Code session workflows](https://qwenlm.github.io/qwen-code-docs/en/users/common-workflow/), [Commands](https://qwenlm.github.io/qwen-code-docs/en/users/features/commands/).
 
 ### Junie CLI
 
