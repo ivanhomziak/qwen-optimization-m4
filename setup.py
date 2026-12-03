@@ -885,7 +885,7 @@ def ensure_desktop():
         raise RuntimeError("Select the authorized local desktop-linux context and retry")
     status = docker("status", check=False)
     try:
-        ready = bool(re.search(r"llama\\.cpp\\s+Running", status.stdout, re.I)) and isinstance(api("/models").get("data"), list)
+        ready = bool(re.search(r"llama\.cpp\s+Running", status.stdout, re.I)) and isinstance(api("/models").get("data"), list)
     except (OSError, ValueError, AttributeError):
         ready = False
     if ready:
@@ -895,7 +895,7 @@ def ensure_desktop():
     for _ in range(24):
         try:
             status = docker("status", check=False)
-            if re.search(r"llama\\.cpp\\s+Running", status.stdout, re.I) and isinstance(api("/models").get("data"), list):
+            if re.search(r"llama\.cpp\s+Running", status.stdout, re.I) and isinstance(api("/models").get("data"), list):
                 report("Docker Model Runner / host API", "CONFIGURED")
                 return
         except (OSError, ValueError, AttributeError):
