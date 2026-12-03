@@ -2,6 +2,9 @@
 """Install local Qwen3.6/Qwen3.8 profiles on an authorized macOS runner."""
 import argparse
 import copy
+import hashlib
+import fcntl
+import time
 import datetime
 import json
 import os
@@ -25,8 +28,11 @@ MODELS.update({
     "qwen36-mtp": ("ai/qwen3.6:35b-a3b-mtp-q4_K_M", "Qwen3.6 MTP"),
     "qwen38-mtp": ("local/qwen3.8:27b-mtp-q4_K_M", "Qwen3.8 MTP"),
 })
-# The dense MTP model must be packaged locally from reviewed, compatible GGUF.
+# Qwen3.8 MTP is packaged into Docker Model Runner from a pinned GGUF.
 LOCAL_MTP_MODEL = MODELS["qwen38-mtp"][0]
+MTP38_URL = "https://huggingface.co/bartowski/Qwen3.8-27B-GGUF/resolve/f7f782271ce686458a3702c5d9f30d9c1354087c/Qwen3.8-27B-Q4_K_M.gguf"
+MTP38_SHA256 = "880a52af8317974f7b4b064a6bc29ff49e188b91aa218e08eea3078b6b1cc673"
+MTP38_CACHE = Path.home() / "Library" / "Caches" / "qwen-optimization-m4"
 DEFAULT_CONTEXT = 98304
 QWEN_OUTPUT_TOKENS = 8192
 QWEN_COMPACTION_THRESHOLD = 0.50
@@ -125,7 +131,7 @@ def save_settings(raw, cfg, path=SETTINGS):
     if path.is_symlink() or current != raw:
         raise RuntimeError(f"{path} changed during setup; close agent clients and retry")
     if raw is not None and json.loads(raw) == cfg:
-        report(str(path), "UNCHANGED")
+        report(str(path), "PASSED", "already configured")
         return
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     backup = None
@@ -187,7 +193,7 @@ def ensure_junie():
         if not binary:
             raise RuntimeError("Junie installer completed but executable was not found; inspect installer output")
     version = run(binary, "--version", timeout=60)
-    report("Junie CLI", "ALREADY INSTALLED" if installed else "INSTALLED",
+    report("Junie CLI", "PASSED" if installed else "INSTALLED",
            (version.stdout or version.stderr).strip())
     return binary
 
@@ -221,7 +227,7 @@ def ensure_qwen():
         if not binary:
             raise RuntimeError("Qwen Code installer completed but executable was not found; inspect installer output")
     version = run(binary, "--version", timeout=60)
-    report("Qwen Code CLI", "ALREADY INSTALLED" if installed else "INSTALLED",
+    report("Qwen Code CLI", "PASSED" if installed else "INSTALLED",
            (version.stdout or version.stderr).strip())
     return binary
 
@@ -784,6 +790,127 @@ def security_self_test():
     extra["modelProviders"]["anthropic"] = [{"id": "test-external"}]
     assert dict(qwen_security_findings(extra, list(STANDARD_KEYS)))["Qwen Code additional stored model routes"] == "REVIEW REQUIRED"
 
+
+def file_sha256(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(8 * 1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def verify_gguf(path, expected):
+    if not path.is_file() or path.is_symlink():
+        raise RuntimeError("GGUF must be an existing regular file, not a symlink")
+    with path.open("rb") as stream:
+        if stream.read(4) != b"GGUF":
+            raise RuntimeError("Invalid GGUF magic")
+    if not re.fullmatch(r"[a-fA-F0-9]{64}", expected or ""):
+        raise RuntimeError("A trusted SHA-256 is required")
+    if file_sha256(path) != expected.lower():
+        raise RuntimeError("GGUF SHA-256 mismatch; do not package this file")
+    report("GGUF integrity", "PASSED", "SHA-256 matches")
+
+
+def provision_mtp38(args):
+    # The caller already checked that the target model is absent. Never overwrite it.
+    if args.mtp_gguf:
+        path = Path(args.mtp_gguf).expanduser().absolute()
+        verify_gguf(path, args.mtp_sha256 or MTP38_SHA256)
+    else:
+        if not args.allow_community_model:
+            raise RuntimeError("Qwen3.8 MTP requires explicit approval of the pinned community GGUF: "
+                               "rerun --install --enable-mtp --model qwen38 --allow-community-model, "
+                               "or supply --mtp-gguf and --mtp-sha256. See README.")
+        MTP38_CACHE.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if MTP38_CACHE.is_symlink():
+            raise RuntimeError("Refusing symlinked model cache")
+        path = MTP38_CACHE / "Qwen3.8-27B-Q4_K_M.gguf"
+        partial = path.with_suffix(".gguf.part")
+        if not path.exists():
+            if partial.is_symlink():
+                raise RuntimeError("Refusing symlinked partial download")
+            # Leave space for the download, Docker's copy and working storage.
+            if shutil.disk_usage(MTP38_CACHE).free < 40 * 1024**3:
+                raise RuntimeError("Need at least 40 GiB free for new Qwen3.8 MTP download and packaging")
+            report("Qwen3.8 GGUF", "DOWNLOADING", "pinned community artifact; resumable")
+            subprocess.run(["curl", "--fail", "--show-error", "--location",
+                            "--proto", "=https", "--proto-redir", "=https",
+                            "--connect-timeout", "20", "--speed-time", "120",
+                            "--speed-limit", "1024", "--max-time", "14400",
+                            "--continue-at", "-", "--output", str(partial), MTP38_URL],
+                           check=True, timeout=14500)
+            verify_gguf(partial, MTP38_SHA256)
+            os.replace(partial, path)
+        else:
+            verify_gguf(path, MTP38_SHA256)
+            report("GGUF download", "PASSED", "verified cached file")
+    if LOCAL_MTP_MODEL in {model_alias(m["id"]) for m in api("/models")["data"]}:
+        report(LOCAL_MTP_MODEL, "PASSED", "already registered; runtime verification follows")
+        return
+    if shutil.disk_usage(path.parent).free < path.stat().st_size + 2 * 1024**3:
+        raise RuntimeError("Insufficient free space for Docker model packaging")
+    docker("package", "--gguf", str(path), LOCAL_MTP_MODEL, timeout=3600)
+    if LOCAL_MTP_MODEL not in {model_alias(m["id"]) for m in api("/models")["data"]}:
+        raise RuntimeError("Packaged model not visible in Docker Model Runner")
+    report(LOCAL_MTP_MODEL, "INSTALLED", "Docker model package")
+
+
+def ensure_desktop():
+    """Only enable an authorized local Docker Desktop; no sudo or policy changes."""
+    if not shutil.which("docker"):
+        for directory in (Path.home() / ".docker" / "bin", Path("/usr/local/bin"),
+                          Path("/Applications/Docker.app/Contents/Resources/bin")):
+            if (directory / "docker").is_file():
+                os.environ["PATH"] = str(directory) + os.pathsep + os.environ.get("PATH", "")
+                break
+    if not shutil.which("docker"):
+        raise RuntimeError("Install Docker Desktop for Apple Silicon from docker.com and accept its license; "
+                           "then rerun bootstrap.sh")
+    result = run("docker", "info", check=False, timeout=30)
+    if result.returncode:
+        run("open", "-a", "Docker", timeout=30)
+        for _ in range(24):
+            time.sleep(5)
+            if run("docker", "info", check=False, timeout=30).returncode == 0:
+                break
+        else:
+            raise RuntimeError("Docker Desktop did not become ready; complete its onboarding and retry")
+    if run("docker", "context", "show").stdout.strip() != "desktop-linux":
+        raise RuntimeError("Select the authorized local desktop-linux context and retry")
+    status = docker("status", check=False)
+    try:
+        ready = bool(re.search(r"llama\\.cpp\\s+Running", status.stdout, re.I)) and isinstance(api("/models").get("data"), list)
+    except (OSError, ValueError, AttributeError):
+        ready = False
+    if ready:
+        report("Docker Model Runner / host API", "PASSED", "already ready")
+        return
+    run("docker", "desktop", "enable", "model-runner", "--tcp", "12434", timeout=180)
+    for _ in range(24):
+        try:
+            status = docker("status", check=False)
+            if re.search(r"llama\\.cpp\\s+Running", status.stdout, re.I) and isinstance(api("/models").get("data"), list):
+                report("Docker Model Runner / host API", "CONFIGURED")
+                return
+        except (OSError, ValueError, AttributeError):
+            pass
+        time.sleep(5)
+    raise RuntimeError("Model Runner not ready; inspect Docker Desktop settings and authorized port 12434")
+
+
+def acquire_setup_lock():
+    # Advisory lock, released by the OS even on process termination.
+    path = Path.home() / ".qwen-optimization-m4.lock"
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        raise RuntimeError("Another setup process is running")
+    return fd
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
@@ -802,9 +929,19 @@ def main():
                         help="experimental MTP profiles; 96K default retained; implies Q8 KV cache and Flash Attention")
     parser.add_argument("--mtp-draft-tokens", type=int, choices=range(1, 7), default=None,
                         help="maximum draft tokens, 1..6 (default 2; requires --enable-mtp)")
+    parser.add_argument("--allow-community-model", action="store_true", help="approve pinned Bartowski Qwen3.8 MTP GGUF download")
+    parser.add_argument("--mtp-gguf", help="use a reviewed local Qwen3.8 embedded-MTP GGUF")
+    parser.add_argument("--mtp-sha256", help="trusted SHA-256 of local GGUF; defaults to pinned artifact hash")
+    parser.add_argument("--bootstrap", action="store_true", help="start local Docker Desktop and enable Model Runner if necessary; requires --install")
     parser.add_argument("--verify", action="store_true", help="repeat short inference even if configured")
     parser.add_argument("--harden", action="store_true", help="merge safer local model and approval defaults; requires --apply, --install or --check")
     args = parser.parse_args()
+    if args.bootstrap and not args.install:
+        parser.error("--bootstrap requires --install")
+    if (args.allow_community_model or args.mtp_gguf or args.mtp_sha256) and not (args.enable_mtp and args.model in ("qwen38", "both") and (args.install or (args.apply and args.pull))):
+        parser.error("GGUF acquisition options require Qwen3.8 MTP and --install or --apply --pull")
+    if args.mtp_sha256 and not args.mtp_gguf:
+        parser.error("--mtp-sha256 requires --mtp-gguf")
     if args.mtp_draft_tokens is not None and not args.enable_mtp:
         parser.error("--mtp-draft-tokens requires --enable-mtp")
     if args.enable_mtp and args.context != DEFAULT_CONTEXT:
@@ -832,7 +969,7 @@ def main():
     if args.enable_mtp:
         report("MTP", "EXPERIMENTAL", "96K, one slot; actual draft acceptance must be verified")
         if LOCAL_MTP_MODEL in selected:
-            report(LOCAL_MTP_MODEL, "LOCAL ONLY", "prepackage a reviewed embedded-MTP GGUF; see README")
+            report(LOCAL_MTP_MODEL, "EXPERIMENTAL", "pinned GGUF packaged by Docker; existing model reused")
     for model in selected:
         print("docker model configure --context-size", args.context, model, "--", " ".join(flags))
     if not (args.apply or args.install or args.check):
@@ -846,11 +983,15 @@ def main():
     if os.geteuid() == 0:
         raise RuntimeError("Run as your regular user, without sudo")
     report("Apple Silicon", "VERIFIED")
-    if not shutil.which("docker"):
-        raise RuntimeError("Install and start Docker Desktop with Model Runner enabled")
+    if args.apply or args.install:
+        lock_fd = acquire_setup_lock()
     for key in ("DOCKER_HOST", "DOCKER_CONTEXT", "MODEL_RUNNER_HOST", "MODEL_RUNNER_CONTEXT"):
         if os.environ.get(key):
             raise RuntimeError(f"Unset {key} only after verifying you are using local Docker Desktop")
+    if args.bootstrap:
+        ensure_desktop()
+    if not shutil.which("docker"):
+        raise RuntimeError("Install and start Docker Desktop with Model Runner enabled")
     if run("docker", "context", "show").stdout.strip() != "desktop-linux":
         raise RuntimeError("Use the authorized local Docker Desktop context")
     report("Docker CLI / desktop-linux context", "VERIFIED")
@@ -906,22 +1047,22 @@ def main():
                 ready = False
         for model in selected:
             present = model_alias(model) in model_ids
-            report(model, "ALREADY INSTALLED" if present else "MISSING")
+            report(model, "PASSED" if present else "MISSING")
             match = stored_config(model, args.context, flags) if present else False
-            report(model + " stored runtime", "CONFIGURED" if match is True else
+            report(model + " stored runtime", "PASSED" if match is True else
                    "UNVERIFIED" if match is None else "NEEDS CONFIGURATION")
             ready = ready and present and match is True
         for path, raw, original, desired in profiles:
             matches = raw is not None and original == desired
-            report(str(path), "UNCHANGED" if matches else "NEEDS CONFIGURATION")
+            report(str(path), "PASSED" if matches else "NEEDS CONFIGURATION")
             ready = ready and matches
         report("Runtime inference", "SKIPPED", "read-only check; no model load requested")
         return 0 if ready else 1
 
     # Preflight all files before any model/config mutations.
     missing = [m for m in selected if model_alias(m) not in model_ids]
-    if LOCAL_MTP_MODEL in missing:
-        raise RuntimeError("Qwen3.8 MTP requires a reviewed local embedded-MTP GGUF; package it as documented in README. No automatic third-party download.")
+    if LOCAL_MTP_MODEL in missing and not (args.allow_community_model or args.mtp_gguf):
+        raise RuntimeError("Missing Qwen3.8 MTP: use --install --enable-mtp --model qwen38 --allow-community-model or provide a reviewed local GGUF")
     if missing and not (args.install or args.pull):
         raise RuntimeError("Models missing; use --install or --apply --pull")
     # A config-only run must not depend on parsing the running-model list.
@@ -955,7 +1096,9 @@ def main():
             report("Qwen Code CLI", "MISSING", "profile only; use --install --agent qwen")
     for model in selected:
         if model not in missing:
-            report(model, "ALREADY INSTALLED")
+            report(model, "PASSED", "already installed")
+        elif model == LOCAL_MTP_MODEL:
+            provision_mtp38(args)
         else:
             report(model, "INSTALLING", "large model download")
             docker("pull", model, timeout=7200)
@@ -966,8 +1109,9 @@ def main():
     # Two configured models do not mean two resident models. Only load one at a time.
     for model in selected:
         match = runtime_matches[model]
+        if match is True:
+            report(model + " stored runtime", "PASSED", "already configured")
         if match is True and not (args.verify or args.enable_mtp):
-            report(model + " stored runtime", "UNCHANGED")
             report(model + " smoke test", "SKIPPED", "use --verify to repeat")
             continue
         if match is None:
