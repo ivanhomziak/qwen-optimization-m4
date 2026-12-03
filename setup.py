@@ -20,6 +20,8 @@ MODEL = "ai/qwen3.6:35b-a3b-q4_K_M"
 MODEL_ID = "docker.io/" + MODEL
 MODELS = {"qwen36": (MODEL, "Qwen3.6"), "qwen38": ("ai/qwen3.8:latest", "Qwen3.8")}
 DEFAULT_CONTEXT = 98304
+QWEN_OUTPUT_TOKENS = 8192
+QWEN_COMPACTION_THRESHOLD = 0.50
 BASE = "http://127.0.0.1:12434/engines/v1"
 SETTINGS = Path.home() / ".qwen" / "settings.json"
 JUNIE_USER_CONFIG = Path.home() / ".junie" / "config.json"
@@ -67,7 +69,7 @@ def profile(original, context, key="qwen36"):
     if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
         raise ValueError("context.fileName must be a string or list of strings")
     ctx["fileName"] = list(dict.fromkeys(names + ["AGENTS.md"]))
-    ctx["autoCompactThreshold"] = 0.65
+    ctx["autoCompactThreshold"] = QWEN_COMPACTION_THRESHOLD
     providers = obj(cfg, "modelProviders")
     entries = providers.setdefault("openai", [])
     if not isinstance(entries, list) or not all(isinstance(e, dict) for e in entries):
@@ -83,7 +85,7 @@ def profile(original, context, key="qwen36"):
     gen = obj(entry, "generationConfig")
     gen.update(timeout=600000, streamIdleTimeoutMs=600000, maxRetries=1,
                contextWindowSize=context)
-    obj(gen, "samplingParams").update(temperature=0.6, top_p=0.95, max_tokens=4096)
+    obj(gen, "samplingParams").update(temperature=0.6, top_p=0.95, max_tokens=QWEN_OUTPUT_TOKENS)
     # Replace only this model; preserve all other provider entries.
     new_entries = []
     inserted = False
@@ -487,7 +489,13 @@ def self_test():
         command = shlex.split(qwen_launch_command("/path with spaces/qwen", key))
         assert command == ["DMR_API_KEY=not-needed", "/path with spaces/qwen",
                            "--auth-type", "openai", "--model", "docker.io/" + MODELS[key][0]]
-    assert both["context"]["autoCompactThreshold"] == 0.65
+    assert QWEN_COMPACTION_THRESHOLD == 0.50
+    assert QWEN_OUTPUT_TOKENS == 8192
+    assert both["context"]["autoCompactThreshold"] == QWEN_COMPACTION_THRESHOLD
+    for key in MODELS:
+        entry = next(e for e in both["modelProviders"]["openai"]
+                     if e.get("id") == "docker.io/" + MODELS[key][0])
+        assert entry["generationConfig"]["samplingParams"]["max_tokens"] == QWEN_OUTPUT_TOKENS
     print("Configuration, parser, installer-mock and temporary-file self-tests passed (no downloads, Docker or user settings writes).")
 
 # Static privacy review only. Never change monitoring or security controls.
