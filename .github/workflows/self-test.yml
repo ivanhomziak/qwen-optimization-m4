@@ -1,0 +1,28 @@
+name: Offline self-test
+on:
+  pull_request:
+  push:
+    branches: [main, feat/mtp-96k]
+permissions:
+  contents: read
+jobs:
+  self-test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - run: bash -n bootstrap.sh
+      - run: python3 -m py_compile setup.py
+      - run: python3 setup.py --self-test
+      - run: python3 setup.py --model both
+      - run: python3 setup.py --enable-mtp --model qwen36
+      - name: Reject unapproved MTP and community override
+        run: |
+          if python3 setup.py --enable-mtp --model qwen38; then exit 1; fi
+          if python3 setup.py --enable-mtp --model both; then exit 1; fi
+          if python3 setup.py --allow-community-model; then exit 1; fi
+          if python3 setup.py --mtp-gguf example.gguf; then exit 1; fi

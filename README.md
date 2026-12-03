@@ -4,6 +4,18 @@ Install and configure local Qwen3.6 and Qwen3.8 coding-agent profiles on Apple S
 
 **Both models default to 96K (98,304 tokens).** This is an experimental profile on 32 GiB unified memory, especially for dense Qwen3.8. The models are alternatives, not concurrent inference workers. A short inference does not prove full-context stability. Use only in environments authorized for local AI processing.
 
+## Official providers only — fresh-machine bootstrap
+
+Model acquisition is restricted to the explicit Docker-published `ai/` allowlist in setup.py. These artifacts are distributed by Docker (Verified Publisher); that does not imply Alibaba itself produced each quantization or that artifacts have been independently audited. No direct third-party GGUF downloads, arbitrary local GGUF imports, or community override are supported. Any new source must be reviewed and added explicitly in code.
+
+```bash
+bash bootstrap.sh --model both
+# Official Docker Qwen3.6 MTP only (experimental):
+bash bootstrap.sh --model qwen36 --enable-mtp
+```
+
+The bootstrap checks/reuses prerequisites, starts and enables Docker Model Runner when needed, installs missing agents, pulls missing allowlisted models through Docker, configures 96K and verifies inference. If Python or Docker Desktop is missing it opens official installation instructions and exits for operator installation and onboarding. It never uses sudo or changes security policies. Existing model tags and unrelated agent routes are not deleted; a previously imported or retagged artifact is not authenticated merely by its name. Review existing artifacts and effective agent routes before use. If GitHub DNS is unavailable, obtain the checkout through an approved network or approved offline transfer.
+
 ## Prerequisites
 
 - Apple Silicon macOS, 32 GiB or more for 96K, Python 3.9+.
@@ -12,7 +24,7 @@ Install and configure local Qwen3.6 and Qwen3.8 coding-agent profiles on Apple S
 - Authorized internet access for the official Junie/Qwen Code installers and Docker model registry if components are missing. Allow adequate free disk space for both model downloads. The Qwen Code standalone installer bundles Node.js, so Homebrew and a separate Node.js installation are not required.
 - Close IntelliJ IDEA, Air, Junie, Qwen Code and other inference clients before applying configuration. Stop unrelated loaded models manually. Do not send corporate data to an unapproved agent or endpoint.
 
-No sudo, system memory tuning, security-policy changes or container deletion are performed by setup. Official installers can update the user shell PATH. Installation uses the current upstream standalone release rather than a pinned version; existing CLI installations are reused and not upgraded.
+No sudo, system memory tuning, security-policy changes or container deletion are performed by setup. The explicit `--bootstrap` mode may start Docker Desktop and enable its Model Runner host API. Official installers can update the user shell PATH. Installation uses the current upstream standalone release rather than a pinned version; existing CLI installations are reused and not upgraded.
 
 ## Quick start
 
@@ -24,7 +36,7 @@ python3 setup.py --check
 python3 setup.py --install
 ```
 
-The repository is private; authenticate to GitHub first. For an existing checkout, run `git pull --ff-only`.
+For an existing checkout, run `git pull --ff-only`. For the experimental MTP implementation, check out the `feat/mtp-96k` branch until it is merged.
 
 `--install` installs selected agent CLIs (Junie and Qwen Code by default) only if missing, downloads missing selected models, configures runtime parameters, performs short local inference tests when runtime configuration needs changing, and updates the selected agent profiles. Existing installed components are reused. The two models are tested sequentially and unloaded after their tests. If the stored runtime configuration already matches, it is not reapplied and the smoke test is skipped unless `--verify` is requested.
 
@@ -56,6 +68,86 @@ python3 setup.py
 ```
 
 Use `--apply --pull` to permit missing model downloads without installing agent executables. `--check` verifies selected CLI executables via `--version`; a missing or unusable executable returns nonzero. `--apply` only writes profiles, and reports a missing CLI rather than installing it. `--check` does not load models, run inference, install packages, or write configuration files. It reports UNVERIFIED when stored runtime readback is unavailable; this is not evidence that the runner is misconfigured. It returns nonzero for missing, mismatched, or unverifiable requirements. A failing prerequisite stops the check.
+
+## Experimental MTP mode (96K)
+
+Standard mode remains the default. MTP uses separate model artifacts and separate agent profiles, so a failed MTP test cannot replace the Standard model's runtime configuration. MTP mode always retains the 98,304-token context, one inference slot, Flash Attention, and Q8 K/V cache. Start with two draft tokens. No context reduction or silent fallback is performed.
+
+| Profile | Docker model | Junie custom profile |
+| --- | --- | --- |
+| Qwen3.6 MTP | `ai/qwen3.6:35b-a3b-mtp-q4_K_M` | `qwen36-mtp-local` |
+| Qwen3.8 MTP | Blocked: no approved Docker MTP artifact verified | Not created |
+
+### Qwen3.6: install and verify
+
+Close all agent clients and unload previously active models before switching. Use a Docker Desktop Model Runner build with llama.cpp support for embedded MTP and the runtime flags below. The official Docker Hub [Qwen3.6 tags](https://hub.docker.com/r/ai/qwen3.6/tags) include the MTP-specific 4-bit artifact.
+
+```bash
+python3 setup.py --self-test
+python3 setup.py --enable-mtp --model qwen36
+python3 setup.py --install --enable-mtp --model qwen36
+python3 setup.py --check --enable-mtp --model qwen36
+```
+
+The install configures these flags:
+
+```text
+--parallel 1 --flash-attn on --cache-type-k q8_0 --cache-type-v q8_0
+--spec-type draft-mtp --spec-draft-n-max 2
+```
+
+The script verifies exact stored flags and performs a fresh synthetic Java completion. A successful short test must confirm one slot, 98,304 tokens, and new MTP-specific log statistics with nonzero accepted draft tokens. Missing/rotated logs, unsupported flags, absent weights, or a failed inference stop setup; agent profiles are not written. Runtime settings for the experimental artifact may already have changed. An MTP apply always repeats the smoke test, even when stored settings match. A read-only check validates stored settings only.
+
+Launch the MTP agent with the command printed by setup:
+
+```bash
+junie --model custom:qwen36-mtp-local
+# Alternatively, after closing Junie:
+DMR_API_KEY=not-needed qwen --auth-type openai --model docker.io/ai/qwen3.6:35b-a3b-mtp-q4_K_M
+```
+
+### Qwen3.8: official Docker standard mode (96K)
+
+No separately identified Docker-published Qwen3.8 27B MTP artifact was verified. The standard Docker model remains available; architecture-level MTP support alone does not establish that the packaged artifact contains usable draft weights. Requests for Qwen3.8 MTP or both models in MTP mode fail before setup changes. Do not silently substitute another model or enable MTP on an unverified artifact.
+
+```bash
+bash bootstrap.sh --model qwen38
+python3 setup.py --check --model qwen38
+junie --model custom:qwen38-local
+# Alternatively, after closing Junie:
+DMR_API_KEY=not-needed qwen --auth-type openai --model docker.io/ai/qwen3.8:latest
+```
+
+The standard profile uses one inference slot and 98,304 tokens by default. Existing configurations and models are reused when checks pass. The previous community acquisition flag and arbitrary GGUF options are removed. A new approved Qwen3.8 MTP artifact would require a reviewed allowlist update and successful actual draft-acceptance validation. Existing community files or manually configured profiles are not automatically deleted; do not select them.
+
+### Compare MTP with Standard mode
+
+Use the same model family, fixed 96K context, Q8 cache, synthetic Java prompt, and one slot. Close all agents and unload any nonselected model first. Record the reported decode rate and MTP draft acceptance as well as macOS Memory Pressure, swap, and thermal behavior.
+
+```bash
+# Standard baseline (existing non-MTP artifact)
+python3 setup.py --apply --verify --q8-cache --model qwen36
+# MTP sweep; run each separately and record the results
+python3 setup.py --apply --enable-mtp --model qwen36 --mtp-draft-tokens 1
+python3 setup.py --apply --enable-mtp --model qwen36 --mtp-draft-tokens 2
+python3 setup.py --apply --enable-mtp --model qwen36 --mtp-draft-tokens 3
+python3 setup.py --apply --enable-mtp --model qwen36 --mtp-draft-tokens 4
+python3 setup.py --apply --enable-mtp --model qwen36 --mtp-draft-tokens 6
+```
+
+Reported decode rate is based on a short synthetic smoke request, not a standardized benchmark; repeat measurements and run representative long-context coding workloads before selecting a setting. Different quantized artifacts may confound comparisons. MTP is not guaranteed to be faster, particularly on MoE or under memory pressure. See [llama.cpp speculative decoding](https://github.com/ggml-org/llama.cpp/blob/master/docs/speculative.md).
+
+### Return to Standard mode
+
+Close agents and unload the MTP artifact first. Standard configurations and model files are preserved; reselect Standard profiles with:
+
+```bash
+python3 setup.py --apply --model qwen36
+python3 setup.py --apply --model qwen38
+# Or install any missing Standard artifact with --install.
+```
+
+No automatic model deletion or fallback occurs. Previously installed profiles remain on disk but only the currently allowlisted models are managed by setup; do not use old third-party profiles. In particular, keep only one model resident on Laptop 2.
 
 ## Configuration
 
