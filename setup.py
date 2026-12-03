@@ -2,7 +2,6 @@
 """Install local Qwen3.6/Qwen3.8 profiles on an authorized macOS runner."""
 import argparse
 import copy
-import hashlib
 import fcntl
 import time
 import datetime
@@ -23,16 +22,10 @@ MODEL = "ai/qwen3.6:35b-a3b-q4_K_M"
 MODEL_ID = "docker.io/" + MODEL
 MODELS = {"qwen36": (MODEL, "Qwen3.6"), "qwen38": ("ai/qwen3.8:latest", "Qwen3.8")}
 STANDARD_KEYS = ("qwen36", "qwen38")
-MTP_KEYS = {"qwen36": "qwen36-mtp", "qwen38": "qwen38-mtp"}
+MTP_KEYS = {"qwen36": "qwen36-mtp"}
 MODELS.update({
     "qwen36-mtp": ("ai/qwen3.6:35b-a3b-mtp-q4_K_M", "Qwen3.6 MTP"),
-    "qwen38-mtp": ("local/qwen3.8:27b-mtp-q4_K_M", "Qwen3.8 MTP"),
 })
-# Qwen3.8 MTP is packaged into Docker Model Runner from a pinned GGUF.
-LOCAL_MTP_MODEL = MODELS["qwen38-mtp"][0]
-MTP38_URL = "https://huggingface.co/bartowski/Qwen3.8-27B-GGUF/resolve/f7f782271ce686458a3702c5d9f30d9c1354087c/Qwen3.8-27B-Q4_K_M.gguf"
-MTP38_SHA256 = "880a52af8317974f7b4b064a6bc29ff49e188b91aa218e08eea3078b6b1cc673"
-MTP38_CACHE = Path.home() / "Library" / "Caches" / "qwen-optimization-m4"
 DEFAULT_CONTEXT = 98304
 QWEN_OUTPUT_TOKENS = 8192
 QWEN_COMPACTION_THRESHOLD = 0.50
@@ -387,6 +380,8 @@ def runtime_flags(q8_cache=False, mtp=False, draft_tokens=2):
 
 def selected_keys(model, mtp=False):
     keys = list(STANDARD_KEYS) if model == "both" else [model]
+    if mtp and any(key not in MTP_KEYS for key in keys):
+        raise ValueError("No approved Docker-published Qwen3.8 MTP artifact verified; use standard Qwen3.8 or --enable-mtp --model qwen36")
     return [MTP_KEYS[key] for key in keys] if mtp else keys
 
 def mtp_stats(logs):
@@ -446,8 +441,15 @@ def smoke_test(model, context, mtp=False):
 def mtp_self_test():
     assert DEFAULT_CONTEXT == 98304
     assert selected_keys("both") == ["qwen36", "qwen38"]
-    assert selected_keys("both", True) == ["qwen36-mtp", "qwen38-mtp"]
-    assert selected_keys("qwen38", True) == ["qwen38-mtp"]
+    assert selected_keys("qwen36", True) == ["qwen36-mtp"]
+    for denied in ("both", "qwen38"):
+        try:
+            selected_keys(denied, True)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Unapproved MTP model selected")
+    assert all(model.startswith("ai/") for model, _ in MODELS.values())
     assert runtime_flags() == ["--parallel", "1"]
     flags = runtime_flags(mtp=True)
     assert flags == ["--parallel", "1", "--flash-attn", "on", "--cache-type-k", "q8_0",
@@ -460,7 +462,7 @@ def mtp_self_test():
             pass
         else:
             raise AssertionError("Invalid draft length accepted")
-    keys = selected_keys("both", True)
+    keys = selected_keys("qwen36", True)
     cfg = combined_profile({}, DEFAULT_CONTEXT, keys)
     assert combined_profile(cfg, DEFAULT_CONTEXT, keys) == cfg
     for key in keys:
@@ -472,7 +474,7 @@ def mtp_self_test():
                    for e in cfg["modelProviders"]["openai"])
     baseline = combined_profile(cfg, DEFAULT_CONTEXT, selected_keys("both"))
     assert baseline["model"]["name"] == MODEL_ID
-    assert len(baseline["modelProviders"]["openai"]) == 4
+    assert len(baseline["modelProviders"]["openai"]) == 3
     old = "statistics draft-mtp: #gen tokens = 4, #acc tokens = 3\n"
     new = "statistics  draft-mtp: #calls(b,g,a) = 1 152 152, #gen drafts = 152, #acc drafts = 125, #gen tokens = 304, #acc tokens = 237\n"
     assert fresh_mtp_stats(old, old + new) == (304, 237)
@@ -791,71 +793,6 @@ def security_self_test():
     assert dict(qwen_security_findings(extra, list(STANDARD_KEYS)))["Qwen Code additional stored model routes"] == "REVIEW REQUIRED"
 
 
-def file_sha256(path):
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(8 * 1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-def verify_gguf(path, expected):
-    if not path.is_file() or path.is_symlink():
-        raise RuntimeError("GGUF must be an existing regular file, not a symlink")
-    with path.open("rb") as stream:
-        if stream.read(4) != b"GGUF":
-            raise RuntimeError("Invalid GGUF magic")
-    if not re.fullmatch(r"[a-fA-F0-9]{64}", expected or ""):
-        raise RuntimeError("A trusted SHA-256 is required")
-    if file_sha256(path) != expected.lower():
-        raise RuntimeError("GGUF SHA-256 mismatch; do not package this file")
-    report("GGUF integrity", "PASSED", "SHA-256 matches")
-
-
-def provision_mtp38(args):
-    # The caller already checked that the target model is absent. Never overwrite it.
-    if args.mtp_gguf:
-        path = Path(args.mtp_gguf).expanduser().absolute()
-        verify_gguf(path, args.mtp_sha256 or MTP38_SHA256)
-    else:
-        if not args.allow_community_model:
-            raise RuntimeError("Qwen3.8 MTP requires explicit approval of the pinned community GGUF: "
-                               "rerun --install --enable-mtp --model qwen38 --allow-community-model, "
-                               "or supply --mtp-gguf and --mtp-sha256. See README.")
-        MTP38_CACHE.mkdir(mode=0o700, parents=True, exist_ok=True)
-        if MTP38_CACHE.is_symlink():
-            raise RuntimeError("Refusing symlinked model cache")
-        path = MTP38_CACHE / "Qwen3.8-27B-Q4_K_M.gguf"
-        partial = path.with_suffix(".gguf.part")
-        if not path.exists():
-            if partial.is_symlink():
-                raise RuntimeError("Refusing symlinked partial download")
-            # Leave space for the download, Docker's copy and working storage.
-            if shutil.disk_usage(MTP38_CACHE).free + (partial.stat().st_size if partial.exists() else 0) < 40 * 1024**3:
-                raise RuntimeError("Need at least 40 GiB free for new Qwen3.8 MTP download and packaging")
-            report("Qwen3.8 GGUF", "DOWNLOADING", "pinned community artifact; resumable")
-            subprocess.run(["curl", "--fail", "--show-error", "--location",
-                            "--proto", "=https", "--proto-redir", "=https",
-                            "--connect-timeout", "20", "--speed-time", "120",
-                            "--speed-limit", "1024", "--max-time", "14400",
-                            "--continue-at", "-", "--output", str(partial), MTP38_URL],
-                           check=True, timeout=14500)
-            verify_gguf(partial, MTP38_SHA256)
-            os.replace(partial, path)
-        else:
-            verify_gguf(path, MTP38_SHA256)
-            report("GGUF download", "PASSED", "verified cached file")
-    if model_alias(LOCAL_MTP_MODEL) in {model_alias(m["id"]) for m in api("/models")["data"]}:
-        report(LOCAL_MTP_MODEL, "PASSED", "already registered; runtime verification follows")
-        return
-    if shutil.disk_usage(Path.home()).free < path.stat().st_size + 2 * 1024**3:
-        raise RuntimeError("Insufficient free space for Docker model packaging")
-    docker("package", "--gguf", str(path), LOCAL_MTP_MODEL, timeout=3600)
-    if model_alias(LOCAL_MTP_MODEL) not in {model_alias(m["id"]) for m in api("/models")["data"]}:
-        raise RuntimeError("Packaged model not visible in Docker Model Runner")
-    report(LOCAL_MTP_MODEL, "INSTALLED", "Docker model package")
-
-
 def ensure_desktop():
     """Only enable an authorized local Docker Desktop; no sudo or policy changes."""
     if not shutil.which("docker"):
@@ -891,7 +828,7 @@ def ensure_desktop():
     if ready:
         report("Docker Model Runner / host API", "PASSED", "already ready")
         return
-    run("docker", "desktop", "enable", "model-runner", "--tcp", "12434", timeout=180)
+    run("docker", "desktop", "enable", "model-runner", "--tcp=12434", timeout=180)
     for _ in range(24):
         try:
             status = docker("status", check=False)
@@ -917,53 +854,6 @@ def acquire_setup_lock():
 
 
 
-def provisioning_self_test():
-    from unittest.mock import patch
-    from types import SimpleNamespace
-    assert model_alias("docker.io/" + LOCAL_MTP_MODEL) == model_alias(LOCAL_MTP_MODEL)
-    assert re.fullmatch(r"[a-f0-9]{64}", MTP38_SHA256)
-    with tempfile.TemporaryDirectory() as directory:
-        path = Path(directory) / "model.gguf"
-        path.write_bytes(b"GGUFsynthetic")
-        digest = hashlib.sha256(path.read_bytes()).hexdigest()
-        verify_gguf(path, digest)
-        for expected in ("invalid", "0" * 64):
-            try:
-                verify_gguf(path, expected)
-            except RuntimeError:
-                pass
-            else:
-                raise AssertionError("Invalid checksum accepted")
-        invalid = Path(directory) / "invalid.gguf"
-        invalid.write_bytes(b"wrong magic")
-        try:
-            verify_gguf(invalid, hashlib.sha256(invalid.read_bytes()).hexdigest())
-        except RuntimeError:
-            pass
-        else:
-            raise AssertionError("Invalid GGUF magic accepted")
-        args = SimpleNamespace(mtp_gguf=str(path), mtp_sha256=digest, allow_community_model=False)
-        found = {"data": [{"id": "docker.io/" + LOCAL_MTP_MODEL}]}
-        with patch(__name__ + ".api", return_value=found), patch(__name__ + ".docker") as command:
-            provision_mtp38(args)
-            command.assert_not_called()
-        with patch(__name__ + ".api", side_effect=[{"data": []}, found]), \
-             patch(__name__ + ".docker") as command, \
-             patch("shutil.disk_usage", return_value=SimpleNamespace(free=50 * 1024**3)):
-            provision_mtp38(args)
-            command.assert_called_once_with("package", "--gguf", str(path), LOCAL_MTP_MODEL, timeout=3600)
-        denied = SimpleNamespace(mtp_gguf=None, mtp_sha256=None, allow_community_model=False)
-        with patch(__name__ + ".docker") as command:
-            try:
-                provision_mtp38(denied)
-            except RuntimeError:
-                pass
-            else:
-                raise AssertionError("Unapproved community download permitted")
-            command.assert_not_called()
-    print("MTP provisioning self-tests passed (no downloads or Docker calls).")
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
@@ -979,22 +869,17 @@ def main():
     parser.add_argument("--agent", choices=["both", "junie", "qwen"], default="both")
     parser.add_argument("--q8-cache", action="store_true", help="experimental quantized K/V cache")
     parser.add_argument("--enable-mtp", action="store_true",
-                        help="experimental MTP profiles; 96K default retained; implies Q8 KV cache and Flash Attention")
+                        help="official Docker Qwen3.6 MTP only; 96K retained; implies Q8 KV cache and Flash Attention")
     parser.add_argument("--mtp-draft-tokens", type=int, choices=range(1, 7), default=None,
                         help="maximum draft tokens, 1..6 (default 2; requires --enable-mtp)")
-    parser.add_argument("--allow-community-model", action="store_true", help="approve pinned Bartowski Qwen3.8 MTP GGUF download")
-    parser.add_argument("--mtp-gguf", help="use a reviewed local Qwen3.8 embedded-MTP GGUF")
-    parser.add_argument("--mtp-sha256", help="trusted SHA-256 of local GGUF; defaults to pinned artifact hash")
     parser.add_argument("--bootstrap", action="store_true", help="start local Docker Desktop and enable Model Runner if necessary; requires --install")
     parser.add_argument("--verify", action="store_true", help="repeat short inference even if configured")
     parser.add_argument("--harden", action="store_true", help="merge safer local model and approval defaults; requires --apply, --install or --check")
     args = parser.parse_args()
     if args.bootstrap and not args.install:
         parser.error("--bootstrap requires --install")
-    if (args.allow_community_model or args.mtp_gguf or args.mtp_sha256) and not (args.enable_mtp and args.model in ("qwen38", "both") and (args.install or (args.apply and args.pull))):
-        parser.error("GGUF acquisition options require Qwen3.8 MTP and --install or --apply --pull")
-    if args.mtp_sha256 and not args.mtp_gguf:
-        parser.error("--mtp-sha256 requires --mtp-gguf")
+    if args.enable_mtp and args.model != "qwen36":
+        parser.error("Official providers only: Qwen3.8 MTP is unavailable until an approved Docker artifact is verified; select --model qwen36 or omit --enable-mtp")
     if args.mtp_draft_tokens is not None and not args.enable_mtp:
         parser.error("--mtp-draft-tokens requires --enable-mtp")
     if args.enable_mtp and args.context != DEFAULT_CONTEXT:
@@ -1004,7 +889,6 @@ def main():
     if args.self_test:
         self_test()
         mtp_self_test()
-        provisioning_self_test()
         security_self_test()
         print("Static security-review self-tests passed.")
         return
@@ -1022,8 +906,6 @@ def main():
     flags = runtime_flags(args.q8_cache, args.enable_mtp, args.mtp_draft_tokens or 2)
     if args.enable_mtp:
         report("MTP", "EXPERIMENTAL", "96K, one slot; actual draft acceptance must be verified")
-        if LOCAL_MTP_MODEL in selected:
-            report(LOCAL_MTP_MODEL, "EXPERIMENTAL", "pinned GGUF packaged by Docker; existing model reused")
     for model in selected:
         print("docker model configure --context-size", args.context, model, "--", " ".join(flags))
     if not (args.apply or args.install or args.check):
@@ -1115,8 +997,6 @@ def main():
 
     # Preflight all files before any model/config mutations.
     missing = [m for m in selected if model_alias(m) not in model_ids]
-    if LOCAL_MTP_MODEL in missing and not (args.allow_community_model or args.mtp_gguf):
-        raise RuntimeError("Missing Qwen3.8 MTP: use --install --enable-mtp --model qwen38 --allow-community-model or provide a reviewed local GGUF")
     if missing and not (args.install or args.pull):
         raise RuntimeError("Models missing; use --install or --apply --pull")
     # A config-only run must not depend on parsing the running-model list.
@@ -1151,8 +1031,6 @@ def main():
     for model in selected:
         if model not in missing:
             report(model, "PASSED", "already installed")
-        elif model == LOCAL_MTP_MODEL:
-            provision_mtp38(args)
         else:
             report(model, "INSTALLING", "large model download")
             docker("pull", model, timeout=7200)
