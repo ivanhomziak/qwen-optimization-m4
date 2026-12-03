@@ -27,4 +27,4 @@ fi
 pass "Docker Desktop application installed"
 # setup.py checks actual local engine, port, model, and agent state.
 python3 setup.py --self-test
-exec python3 setup.py --install --bootstrap --enable-mtp "$@"
+exec python3 setup.py --install --bootstrap "$@"
