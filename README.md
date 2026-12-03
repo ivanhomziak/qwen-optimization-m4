@@ -186,6 +186,27 @@ This is separate from the operational `--check`. It reads only selected local ag
 
 `CONFIGURED OFF` means an explicit false in the inspected JSON, not a proven runtime state. Missing or unsupported fields are `UNVERIFIED`, not presumed safe. Project settings, managed settings, CLI flags and environment overrides may take precedence. Check the installed version's documentation. This assessment does not detect all external services or inspect live traffic.
 
+### Opt-in local agent hardening
+
+For an explicitly authorized local development environment, close all agent sessions before applying:
+
+```bash
+python3 setup.py --self-test
+python3 setup.py --apply --harden
+python3 setup.py --check --harden
+python3 setup.py --security-check
+```
+
+For a new installation use `python3 setup.py --install --harden`. The usual `--agent`, `--model`, `--context` and `--q8-cache` choices still apply. Use the actual desired context and cache profile; the default is 96K and backend-default cache for both models. Like ordinary apply/install, this can reconfigure the selected Docker Model Runner profiles and test them sequentially if runtime settings differ. The final security check intentionally exits 2, because approval and effective network enforcement cannot be established from files alone.
+
+Hardening merges the documented Qwen Code `tools.approvalMode: "default"` (preserves an existing stricter `plan` mode) into the selected user settings, and Junie's `model: "custom:qwen36-local"` (or selected single model) and `brave: false` into `~/.junie/config.json`. Both Junie model profiles and Qwen Code provider profiles retain the selected local endpoint. Changes use the existing private backup and atomic per-file writer. The Junie hardening path supports the default Junie home only; custom locations require administrator review.
+
+Unrelated provider entries, MCP declarations, tool exclusions, hooks, telemetry, audit configuration and update policy are preserved. No managed security files, credentials, firewall, EDR, DLP, system proxies, or project trust controls are modified. An existing corporate policy takes precedence; do not use this mode to override it. The updated security check flags additional provider declarations and reports stored approval defaults, not effective approvals.
+
+Before processing confidential data, have the security team confirm the installed agent versions honor these defaults and enforce approved egress and tool permissions. In particular, Junie documentation notes that built-in JetBrains AI models may be used for summarization if available; a local custom profile does not prove that every helper invocation stays local. Do not select a cloud provider if it is not approved. Qwen Code's model picker may persist a separate endpoint selection; a conflicting stored endpoint is reported for review rather than silently overwritten.
+
+References: [Qwen Code settings](https://qwenlm.github.io/qwen-code-docs/en/users/configuration/settings/), [Junie config.json](https://junie.jetbrains.com/docs/junie-cli-configuration.html), [Junie custom models](https://junie.jetbrains.com/docs/custom-llm-models.html).
+
 ### Reviewable Qwen Code privacy configuration
 
 The file [config/qwen-privacy.example.json](config/qwen-privacy.example.json) is a JSON fragment for a personal or explicitly approved test environment whose policy permits opting out of optional vendor statistics and diagnostic logging. It is not a full settings file and is not automatically applied by setup.
@@ -206,7 +227,7 @@ Junie has a separate documented anonymous-statistics CLI option, not a model-pro
 - Preserve corporate EDR, DLP, audit, monitoring, managed policies and security updates. Never bypass these controls.
 - Treat generated output as untrusted until reviewed and verified by approved deterministic checks.
 
-Neither `--install` nor `--apply` changes the telemetry or monitoring controls. This repository does not certify DORA compliance or guarantee zero egress. It is not a substitute for organizational risk assessment.
+Neither `--install`, `--apply`, nor `--harden` changes the telemetry or monitoring controls. This repository does not certify DORA compliance or guarantee zero egress. It is not a substitute for organizational risk assessment.
 
 References: [Qwen Code settings](https://qwenlm.github.io/qwen-code-docs/en/users/configuration/settings/), [Junie CLI reference](https://junie.jetbrains.com/docs/parameters.html).
 
