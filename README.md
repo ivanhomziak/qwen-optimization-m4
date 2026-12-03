@@ -4,13 +4,17 @@ Install and configure local Qwen3.6 and Qwen3.8 coding-agent profiles on Apple S
 
 **Both models default to 96K (98,304 tokens).** This is an experimental profile on 32 GiB unified memory, especially for dense Qwen3.8. The models are alternatives, not concurrent inference workers. A short inference does not prove full-context stability. Use only in environments authorized for local AI processing.
 
-## Fresh-machine MTP bootstrap
+## Official providers only — fresh-machine bootstrap
+
+Model acquisition is restricted to the explicit Docker-published `ai/` allowlist in setup.py. These artifacts are distributed by Docker (Verified Publisher); that does not imply Alibaba itself produced each quantization or that artifacts have been independently audited. No direct third-party GGUF downloads, arbitrary local GGUF imports, or community override are supported. Any new source must be reviewed and added explicitly in code.
 
 ```bash
-bash bootstrap.sh --model both --allow-community-model
+bash bootstrap.sh --model both
+# Official Docker Qwen3.6 MTP only (experimental):
+bash bootstrap.sh --model qwen36 --enable-mtp
 ```
 
-This is the MTP-specific entry point. It checks/reuses prerequisites, starts and enables Docker Model Runner when needed, installs missing agents, provisions missing models, configures 96K and verifies inference. See the MTP section for the required approval of the pinned community Qwen3.8 GGUF. Use only in an authorized environment. If GitHub DNS is unavailable, obtain the checkout through an approved network or approved offline transfer; the script cannot fetch code it has not received.
+The bootstrap checks/reuses prerequisites, starts and enables Docker Model Runner when needed, installs missing agents, pulls missing allowlisted models through Docker, configures 96K and verifies inference. If Python or Docker Desktop is missing it opens official installation instructions and exits for operator installation and onboarding. It never uses sudo or changes security policies. Existing model tags and unrelated agent routes are not deleted; a previously imported or retagged artifact is not authenticated merely by its name. Review existing artifacts and effective agent routes before use. If GitHub DNS is unavailable, obtain the checkout through an approved network or approved offline transfer.
 
 ## Prerequisites
 
@@ -72,7 +76,7 @@ Standard mode remains the default. MTP uses separate model artifacts and separat
 | Profile | Docker model | Junie custom profile |
 | --- | --- | --- |
 | Qwen3.6 MTP | `ai/qwen3.6:35b-a3b-mtp-q4_K_M` | `qwen36-mtp-local` |
-| Qwen3.8 MTP | `local/qwen3.8:27b-mtp-q4_K_M` (locally packaged) | `qwen38-mtp-local` |
+| Qwen3.8 MTP | Blocked: no approved Docker MTP artifact verified | Not created |
 
 ### Qwen3.6: install and verify
 
@@ -102,40 +106,19 @@ junie --model custom:qwen36-mtp-local
 DMR_API_KEY=not-needed qwen --auth-type openai --model docker.io/ai/qwen3.6:35b-a3b-mtp-q4_K_M
 ```
 
-### Qwen3.8: automatic Docker packaging (96K)
+### Qwen3.8: official Docker standard mode (96K)
 
-The Docker Hub Qwen3.8 tag does not explicitly identify embedded MTP. The installer uses a pinned [Bartowski Qwen3.8-27B Q4_K_M GGUF](https://huggingface.co/bartowski/Qwen3.8-27B-GGUF), a community quantization of the original model with embedded MTP tensors. Revision: `f7f782271ce686458a3702c5d9f30d9c1354087c`; expected SHA-256: `880a52af8317974f7b4b064a6bc29ff49e188b91aa218e08eea3078b6b1cc673`. Apache-2.0; review provenance and organizational policy before approving it. This is not a Docker- or Qwen-published MTP artifact. The checksum pins the published bytes, not model quality or safety.
-
-From a new or existing checkout, close all agent clients and run:
+No separately identified Docker-published Qwen3.8 27B MTP artifact was verified. The standard Docker model remains available; architecture-level MTP support alone does not establish that the packaged artifact contains usable draft weights. Requests for Qwen3.8 MTP or both models in MTP mode fail before setup changes. Do not silently substitute another model or enable MTP on an unverified artifact.
 
 ```bash
-bash bootstrap.sh --model qwen38 --allow-community-model
-# Both MTP models, installed and tested sequentially:
-bash bootstrap.sh --model both --allow-community-model
+bash bootstrap.sh --model qwen38
+python3 setup.py --check --model qwen38
+junie --model custom:qwen38-local
+# Alternatively, after closing Junie:
+DMR_API_KEY=not-needed qwen --auth-type openai --model docker.io/ai/qwen3.8:latest
 ```
 
-The bootstrap checks Apple Silicon, Python and Docker Desktop. If Python or Desktop is missing it opens official installation instructions and exits; complete normal installation/license/permissions and rerun. It never uses sudo, changes DNS, bypasses managed policy, accepts licenses on your behalf, or installs a separate inference engine. On an existing Desktop installation it starts Docker if needed and enables Model Runner TCP support via the documented Docker Desktop CLI. It refuses remote overrides or a non-local context. Older builds that lack the required CLI/runtime features must be updated through the approved Docker Desktop update mechanism. Do not start Docker Engine's Linux-only install-runner on macOS.
-
-The script downloads only missing artifacts, resumes partial downloads under `~/Library/Caches/qwen-optimization-m4`, checks GGUF magic and SHA-256, checks free space, and packages via `docker model package --gguf ... local/qwen3.8:27b-mtp-q4_K_M`. It never pushes to a registry. Approximately 40 GiB free is required for a new Qwen3.8 download and local packaging; storage may vary with Docker's disk location and other models. The download remains cached. A checksum mismatch is a hard failure; remove a corrupt partial file manually after inspecting it. Existing registered models are reused, but the MTP smoke test still must pass. An existing tag is not proof of artifact provenance.
-
-To use an already-reviewed local single-file GGUF instead of downloading:
-
-```bash
-bash bootstrap.sh --model qwen38 --mtp-gguf /absolute/path/model.gguf --mtp-sha256 YOUR_TRUSTED_SHA256
-```
-
-The SHA-256 must come from an independently trusted source; the pinned hash is the default when omitted. If a valid model is already registered, acquisition flags are unnecessary:
-
-```bash
-python3 setup.py --install --enable-mtp --model qwen38
-python3 setup.py --check --enable-mtp --model qwen38
-junie --model custom:qwen38-mtp-local
-DMR_API_KEY=not-needed qwen --auth-type openai --model docker.io/local/qwen3.8:27b-mtp-q4_K_M
-```
-
-Run only one agent/model at a time. Existing model artifacts, configuration and CLI binaries are reused; verified stored steps report PASSED. The short MTP smoke test intentionally repeats on every MTP install/apply, because stored flags alone cannot prove real draft acceptance. No model is silently removed or downgraded; standard mode remains available using the original setup commands. To install standard fallback artifacts on a clean laptop, run `python3 setup.py --install --model both` separately (additional storage required).
-
-Both models remain experimental at 96K on 32 GiB. Successful short inference is not proof of sustained 96K stability, tool-call correctness or higher throughput. No model or runtime is switched to Ollama or a separate llama.cpp process.
+The standard profile uses one inference slot and 98,304 tokens by default. Existing configurations and models are reused when checks pass. The previous community acquisition flag and arbitrary GGUF options are removed. A new approved Qwen3.8 MTP artifact would require a reviewed allowlist update and successful actual draft-acceptance validation. Existing community files or manually configured profiles are not automatically deleted; do not select them.
 
 ### Compare MTP with Standard mode
 
@@ -152,7 +135,7 @@ python3 setup.py --apply --enable-mtp --model qwen36 --mtp-draft-tokens 4
 python3 setup.py --apply --enable-mtp --model qwen36 --mtp-draft-tokens 6
 ```
 
-Repeat for `qwen38` after packaging its local artifact. Reported decode rate is based on a short synthetic smoke request, not a standardized benchmark; repeat measurements and run representative long-context coding workloads before selecting a setting. Different quantized artifacts may confound comparisons. MTP is not guaranteed to be faster, particularly on MoE or under memory pressure. See [llama.cpp speculative decoding](https://github.com/ggml-org/llama.cpp/blob/master/docs/speculative.md).
+Reported decode rate is based on a short synthetic smoke request, not a standardized benchmark; repeat measurements and run representative long-context coding workloads before selecting a setting. Different quantized artifacts may confound comparisons. MTP is not guaranteed to be faster, particularly on MoE or under memory pressure. See [llama.cpp speculative decoding](https://github.com/ggml-org/llama.cpp/blob/master/docs/speculative.md).
 
 ### Return to Standard mode
 
@@ -164,7 +147,7 @@ python3 setup.py --apply --model qwen38
 # Or install any missing Standard artifact with --install.
 ```
 
-No automatic model deletion or fallback occurs. Previously installed MTP profiles remain available but are not the Standard selection. In particular, keep only one model resident on Laptop 2.
+No automatic model deletion or fallback occurs. Previously installed profiles remain on disk but only the currently allowlisted models are managed by setup; do not use old third-party profiles. In particular, keep only one model resident on Laptop 2.
 
 ## Configuration
 
