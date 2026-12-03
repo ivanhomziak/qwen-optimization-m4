@@ -57,6 +57,87 @@ python3 setup.py
 
 Use `--apply --pull` to permit missing model downloads without installing agent executables. `--check` verifies selected CLI executables via `--version`; a missing or unusable executable returns nonzero. `--apply` only writes profiles, and reports a missing CLI rather than installing it. `--check` does not load models, run inference, install packages, or write configuration files. It reports UNVERIFIED when stored runtime readback is unavailable; this is not evidence that the runner is misconfigured. It returns nonzero for missing, mismatched, or unverifiable requirements. A failing prerequisite stops the check.
 
+## Experimental MTP mode (96K)
+
+Standard mode remains the default. MTP uses separate model artifacts and separate agent profiles, so a failed MTP test cannot replace the Standard model's runtime configuration. MTP mode always retains the 98,304-token context, one inference slot, Flash Attention, and Q8 K/V cache. Start with two draft tokens. No context reduction or silent fallback is performed.
+
+| Profile | Docker model | Junie custom profile |
+| --- | --- | --- |
+| Qwen3.6 MTP | `ai/qwen3.6:35b-a3b-mtp-q4_K_M` | `qwen36-mtp-local` |
+| Qwen3.8 MTP | `local/qwen3.8:27b-mtp-q4_K_M` (locally packaged) | `qwen38-mtp-local` |
+
+### Qwen3.6: install and verify
+
+Close all agent clients and unload previously active models before switching. Use a Docker Desktop Model Runner build with llama.cpp support for embedded MTP and the runtime flags below. The official Docker Hub [Qwen3.6 tags](https://hub.docker.com/r/ai/qwen3.6/tags) include the MTP-specific 4-bit artifact.
+
+```bash
+python3 setup.py --self-test
+python3 setup.py --enable-mtp --model qwen36
+python3 setup.py --install --enable-mtp --model qwen36
+python3 setup.py --check --enable-mtp --model qwen36
+```
+
+The install configures these flags:
+
+```text
+--parallel 1 --flash-attn on --cache-type-k q8_0 --cache-type-v q8_0
+--spec-type draft-mtp --spec-draft-n-max 2
+```
+
+The script verifies exact stored flags and performs a fresh synthetic Java completion. A successful short test must confirm one slot, 98,304 tokens, and new MTP-specific log statistics with nonzero accepted draft tokens. Missing/rotated logs, unsupported flags, absent weights, or a failed inference stop setup; agent profiles are not written. Runtime settings for the experimental artifact may already have changed. An MTP apply always repeats the smoke test, even when stored settings match. A read-only check validates stored settings only.
+
+Launch the MTP agent with the command printed by setup:
+
+```bash
+junie --model custom:qwen36-mtp-local
+# Alternatively, after closing Junie:
+DMR_API_KEY=not-needed qwen --auth-type openai --model docker.io/ai/qwen3.6:35b-a3b-mtp-q4_K_M
+```
+
+### Qwen3.8: local embedded-MTP artifact required
+
+The official [Qwen3.8 Docker tags](https://hub.docker.com/r/ai/qwen3.8/tags) do not currently identify an embedded-MTP artifact. The upstream [ggml-org GGUF repository](https://huggingface.co/ggml-org/Qwen3.8-27B-GGUF) provides a target GGUF and separate MTP weights; a separate draft file is not automatically exposed to the Docker-managed native runner.
+
+Obtain or prepare a reviewed, compatible **single GGUF with embedded MTP weights** derived from the original Qwen3.8-27B (not an unrelated fine-tune), verify its provenance/checksum and license, and package it locally. The script does not download community artifacts, run conversion scripts, expose a host path to the inference backend, or push models. Packaging and conversion remain operator responsibilities. See [Docker model package](https://docs.docker.com/reference/cli/docker/model/package/) and the [MTP donor/grafting reference](https://huggingface.co/a4lg/Qwen3.8-27B-MTP-ONLY-GGUF).
+
+```bash
+# Replace the path with your reviewed, already fused GGUF file:
+docker model package --gguf /path/to/Qwen3.8-27B-Q4_K_M-MTP.gguf local/qwen3.8:27b-mtp-q4_K_M
+python3 setup.py --install --enable-mtp --model qwen38
+python3 setup.py --check --enable-mtp --model qwen38
+```
+
+With the local Qwen3.8 artifact present, `--enable-mtp --model both` verifies both MTP profiles sequentially. If the artifact is missing, setup fails before installing agents or mutating runtime configuration. Both models remain experimental at 96K on 32 GiB; short inference success does not establish full-context or long-session stability.
+
+### Compare MTP with Standard mode
+
+Use the same model family, fixed 96K context, Q8 cache, synthetic Java prompt, and one slot. Close all agents and unload any nonselected model first. Record the reported decode rate and MTP draft acceptance as well as macOS Memory Pressure, swap, and thermal behavior.
+
+```bash
+# Standard baseline (existing non-MTP artifact)
+python3 setup.py --apply --verify --q8-cache --model qwen36
+# MTP sweep; run each separately and record the results
+python3 setup.py --apply --enable-mtp --model qwen36 --mtp-draft-tokens 1
+python3 setup.py --apply --enable-mtp --model qwen36 --mtp-draft-tokens 2
+python3 setup.py --apply --enable-mtp --model qwen36 --mtp-draft-tokens 3
+python3 setup.py --apply --enable-mtp --model qwen36 --mtp-draft-tokens 4
+python3 setup.py --apply --enable-mtp --model qwen36 --mtp-draft-tokens 6
+```
+
+Repeat for `qwen38` after packaging its local artifact. Reported decode rate is based on a short synthetic smoke request, not a standardized benchmark; repeat measurements and run representative long-context coding workloads before selecting a setting. Different quantized artifacts may confound comparisons. MTP is not guaranteed to be faster, particularly on MoE or under memory pressure. See [llama.cpp speculative decoding](https://github.com/ggml-org/llama.cpp/blob/master/docs/speculative.md).
+
+### Return to Standard mode
+
+Close agents and unload the MTP artifact first. Standard configurations and model files are preserved; reselect Standard profiles with:
+
+```bash
+python3 setup.py --apply --model qwen36
+python3 setup.py --apply --model qwen38
+# Or install any missing Standard artifact with --install.
+```
+
+No automatic model deletion or fallback occurs. Previously installed MTP profiles remain available but are not the Standard selection. In particular, keep only one model resident on Laptop 2.
+
 ## Configuration
 
 | Setting | Qwen3.6 | Qwen3.8 |
