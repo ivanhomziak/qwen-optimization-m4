@@ -1,0 +1,25 @@
+{
+  "verified_on": "2026-12-03",
+  "models": {
+    "ai/qwen3.6:35b-a3b-q4_K_M": {
+      "publisher": "Docker (Verified Publisher)",
+      "original": "https://huggingface.co/Qwen/Qwen3.6-35B-A3B",
+      "manifest_digest": "sha256:1671a5da75acd93e8ab3da07267d2d6819baea1eedade84f4d5c13cb595ce607",
+      "source": "https://hub.docker.com/layers/ai/qwen3.6/35b-a3b-q4_K_M/images/sha256-1671a5da75acd93e8ab3da07267d2d6819baea1eedade84f4d5c13cb595ce607"
+    },
+    "ai/qwen3.8:27b-q4_K_M": {
+      "publisher": "Docker (Verified Publisher)",
+      "original": "https://huggingface.co/Qwen/Qwen3.8-27B",
+      "manifest_digest": "sha256:67f465c93098fae96fbf897470a3ea6365bad600401abac40c584385a03db791",
+      "source": "https://hub.docker.com/layers/ai/qwen3.8/27b-q4_K_M/images/sha256-67f465c93098fae96fbf897470a3ea6365bad600401abac40c584385a03db791"
+    }
+  },
+  "qwen_code": {
+    "version": "0.29.3",
+    "target": "darwin-arm64",
+    "url": "https://github.com/QwenLM/qwen-code/releases/download/v0.29.3/qwen-code-darwin-arm64.tar.gz",
+    "sha256": "c51858ffb6afe63e36a0c625fe9dbb9fa956077aa8174e6e3c70794a4fa4f160",
+    "size": 87669579,
+    "source": "https://github.com/QwenLM/qwen-code/releases/tag/v0.29.3"
+  }
+}

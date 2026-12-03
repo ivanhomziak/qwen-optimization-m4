@@ -15,11 +15,14 @@ import sys
 import tempfile
 import urllib.request
 import urllib.parse
+from supply_chain import (install_qwen, managed_qwen, model_digest,
+                          pinned_model_ref, verify_model_identity)
 
 MODEL = "ai/qwen3.6:35b-a3b-q4_K_M"
 MODEL_ID = "docker.io/" + MODEL
-MODELS = {"qwen36": (MODEL, "Qwen3.6"), "qwen38": ("ai/qwen3.8:latest", "Qwen3.8")}
-DEFAULT_CONTEXT = 98304
+MODELS = {"qwen36": (MODEL, "Qwen3.6"), "qwen38": ("ai/qwen3.8:27b-q4_K_M", "Qwen3.8")}
+DEFAULT_CONTEXT = 32768
+CONTEXTS = (32768, 40960, 49152, 65536, 98304)
 QWEN_OUTPUT_TOKENS = 8192
 QWEN_COMPACTION_THRESHOLD = 0.50
 BASE = "http://127.0.0.1:12434/engines/v1"
@@ -28,8 +31,6 @@ JUNIE_USER_CONFIG = Path.home() / ".junie" / "config.json"
 JUNIE_HOME = Path(os.environ.get("JUNIE_HOME") or str(Path.home() / ".junie")).expanduser().absolute()
 def junie_path(key):
     return JUNIE_HOME / "models" / f"{key}-local.json"
-JUNIE_INSTALLER = "https://junie.jetbrains.com/install.sh"
-QWEN_INSTALLER = "https://qwen-code-assets.oss-cn-hangzhou.aliyuncs.com/installation/install-qwen-standalone.sh"
 # Never proxy local prompts or follow HTTP redirects.
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs):
@@ -75,9 +76,12 @@ def profile(original, context, key="qwen36"):
     if not isinstance(entries, list) or not all(isinstance(e, dict) for e in entries):
         raise ValueError("modelProviders.openai must be a list of objects")
     aliases = {"docker.io/" + model, model}
+    if key == "qwen38":
+        aliases |= {"ai/qwen3.8:latest", "docker.io/ai/qwen3.8:latest",
+                    "ai/qwen3.8", "docker.io/ai/qwen3.8"}
     if model.endswith(":latest"):
         aliases |= {model[:-7], "docker.io/" + model[:-7]}
-    matches = [e for e in entries if e.get("id") in aliases]
+    matches = [e for e in entries if isinstance(e.get("id"), str) and e["id"] in aliases]
     # Duplicate IDs cannot reliably represent independent backend contexts.
     entry = copy.deepcopy(matches[0]) if matches else {}
     entry.update(id=model_id, name=f"{label} Local {context // 1024}K",
@@ -90,7 +94,7 @@ def profile(original, context, key="qwen36"):
     new_entries = []
     inserted = False
     for old in entries:
-        if old.get("id") in aliases:
+        if isinstance(old.get("id"), str) and old["id"] in aliases:
             if not inserted:
                 new_entries.append(entry)
                 inserted = True
@@ -100,7 +104,7 @@ def profile(original, context, key="qwen36"):
         new_entries.append(entry)
     providers["openai"] = new_entries
     obj(obj(cfg, "security"), "auth")["selectedType"] = "openai"
-    obj(cfg, "model")["name"] = model_id
+    obj(cfg, "model").update(name=model_id, baseUrl=BASE)
     return cfg
 
 def read_settings(path=SETTINGS):
@@ -167,51 +171,23 @@ def ensure_junie():
     binary = find_junie()
     installed = bool(binary)
     if not binary:
-        print("Installing Junie CLI using the official JetBrains installer...", flush=True)
-        with tempfile.TemporaryDirectory(prefix="junie-install-") as directory:
-            installer = str(Path(directory) / "install.sh")
-            subprocess.run(["curl", "--fail", "--silent", "--show-error", "--location",
-                            "--proto", "=https", "--proto-redir", "=https",
-                            "--connect-timeout", "20", "--max-time", "180",
-                            "--output", installer, JUNIE_INSTALLER], check=True, timeout=190)
-            subprocess.run(["/bin/bash", installer], check=True, timeout=900)
-        binary = find_junie()
-        if not binary:
-            raise RuntimeError("Junie installer completed but executable was not found; inspect installer output")
+        raise RuntimeError("Optional Junie is missing. Install it from JetBrains first, "
+                           "or use --agent qwen for the checksum-pinned installation.")
     version = run(binary, "--version", timeout=60)
     report("Junie CLI", "ALREADY INSTALLED" if installed else "INSTALLED",
            (version.stdout or version.stderr).strip())
     return binary
 
 def find_qwen():
-    existing = shutil.which("qwen")
-    if existing:
-        return existing
-    # Official standalone shim and standard Apple Silicon Homebrew location.
-    for candidate in (Path.home() / ".local" / "bin" / "qwen",
-                      Path("/opt/homebrew/bin/qwen")):
-        if candidate.is_file() and os.access(candidate, os.X_OK):
-            return str(candidate)
-    return None
+    # Use this repository's pinned standalone release, independent of PATH.
+    return managed_qwen()
 
 def ensure_qwen():
     binary = find_qwen()
     installed = bool(binary)
     if not binary:
-        print("Installing Qwen Code via the official standalone installer...", flush=True)
-        with tempfile.TemporaryDirectory(prefix="qwen-install-") as directory:
-            installer = str(Path(directory) / "install.sh")
-            subprocess.run(["curl", "--fail", "--silent", "--show-error", "--location",
-                            "--proto", "=https", "--proto-redir", "=https",
-                            "--connect-timeout", "20", "--max-time", "180",
-                            "--output", installer, QWEN_INSTALLER], check=True, timeout=190)
-            # The official standalone archive includes Node.js. Do not silently
-            # switch installers or package managers on a failed download.
-            subprocess.run(["/bin/bash", installer, "--method", "standalone"],
-                           check=True, timeout=900)
-        binary = find_qwen()
-        if not binary:
-            raise RuntimeError("Qwen Code installer completed but executable was not found; inspect installer output")
+        print("Installing pinned official Qwen Code archive after SHA256 verification...", flush=True)
+        binary = install_qwen()
     version = run(binary, "--version", timeout=60)
     report("Qwen Code CLI", "ALREADY INSTALLED" if installed else "INSTALLED",
            (version.stdout or version.stderr).strip())
@@ -221,7 +197,8 @@ def qwen_launch_command(binary, key):
     # Explicit model and provider selection; placeholder is only for local DMR.
     model = "docker.io/" + MODELS[key][0]
     return "DMR_API_KEY=not-needed " + shlex.join(
-        [binary or "qwen", "--auth-type", "openai", "--model", model])
+        [binary or "qwen", "--auth-type", "openai", "--model", model,
+         "--approval-mode", "default"])
 
 def report_qwen_status(binary):
     if not binary:
@@ -240,6 +217,10 @@ def report(component, state, detail=""):
 
 def model_alias(name):
     name = name.lower().removeprefix("docker.io/")
+    # A digest pull can remain the first tag exposed by DMR's model/ps APIs.
+    for model, _ in MODELS.values():
+        if name in (model_digest(model), pinned_model_ref(model).lower().removeprefix("docker.io/")):
+            return model.lower()
     return name if ":" in name else name + ":latest"
 
 def combined_profile(original, context, keys):
@@ -258,7 +239,34 @@ def harden_qwen_config(cfg):
     # Keep stricter plan mode if explicitly chosen.
     if tools_cfg.get("approvalMode") != "plan":
         tools_cfg["approvalMode"] = "default"
+    # Both legacy and current allow lists bypass confirmation in default mode.
+    tools_cfg["allowed"] = []
+    obj(result, "permissions")["allow"] = []
+    obj(result, "general")["enableAutoUpdate"] = False
+    obj(result, "agents")["crossSessionMessaging"] = False
+    # Set privacy defaults for new profiles. Preserve explicit existing policy.
+    for section, key in PRIVACY_FIELDS:
+        obj(result, section).setdefault(key, False)
     return result
+
+def inspect_model(model):
+    result = docker("inspect", model, check=False)
+    if result.returncode:
+        if re.search(r"not found|does not exist|no such model", result.stderr + result.stdout, re.I):
+            return None
+        raise RuntimeError(f"Cannot inspect {model}; check Docker Model Runner")
+    payload = json.loads(result.stdout)
+    verify_model_identity(payload, model)
+    return payload
+
+def pull_locked_model(model):
+    docker("pull", pinned_model_ref(model), timeout=7200)
+    # Tag a verified local digest, never fetch a moving tag as a fallback.
+    digest = model_digest(model)
+    verify_model_identity(json.loads(docker("inspect", digest).stdout), model)
+    docker("tag", digest, "docker.io/" + model)
+    if inspect_model(model) is None:
+        raise RuntimeError("Pinned model was downloaded but its local tag is missing")
 
 def harden_junie_config(cfg, keys):
     """Merge documented user defaults without touching audit or integrations."""
@@ -404,7 +412,7 @@ def self_test():
     assert profile(result, 98304) == result
     assert original["context"]["fileName"] == "QWEN.md"
     assert profile({}, 65536)["model"]["name"] == MODEL_ID
-    for context in (32768, 49152, 65536, 98304):
+    for context in CONTEXTS:
         j = junie_profile(context)
         assert j["id"] == MODEL_ID
         assert j["baseUrl"] == BASE + "/chat/completions"
@@ -475,20 +483,19 @@ def self_test():
         assert ensure_qwen() == "/test/qwen"
         assert not installer.called
         assert report_qwen_status("/test/qwen") is True
-    with patch.object(module, "find_qwen", side_effect=[None, "/test/qwen"]), \
+    with patch.object(module, "find_qwen", return_value=None), \
          patch.object(module, "run", return_value=version), \
-         patch.object(subprocess, "run") as installer:
+         patch.object(module, "install_qwen", return_value="/test/qwen") as installer:
         assert ensure_qwen() == "/test/qwen"
-        assert installer.call_count == 2
-        assert installer.call_args_list[0].args[0][-1] == QWEN_INSTALLER
-        assert installer.call_args_list[1].args[0][-2:] == ["--method", "standalone"]
+        installer.assert_called_once_with()
     assert report_qwen_status(None) is False
     with patch.object(module, "run", side_effect=subprocess.TimeoutExpired("qwen", 60)):
         assert report_qwen_status("/test/qwen") is False
     for key in MODELS:
         command = shlex.split(qwen_launch_command("/path with spaces/qwen", key))
         assert command == ["DMR_API_KEY=not-needed", "/path with spaces/qwen",
-                           "--auth-type", "openai", "--model", "docker.io/" + MODELS[key][0]]
+                           "--auth-type", "openai", "--model", "docker.io/" + MODELS[key][0],
+                           "--approval-mode", "default"]
     assert QWEN_COMPACTION_THRESHOLD == 0.50
     assert QWEN_OUTPUT_TOKENS == 8192
     assert both["context"]["autoCompactThreshold"] == QWEN_COMPACTION_THRESHOLD
@@ -664,7 +671,7 @@ def security_self_test():
     assert hardened["tools"]["approvalMode"] == "default"
     assert hardened["tools"]["exclude"] == original["tools"]["exclude"]
     for field in ("telemetry", "privacy", "mcpServers"):
-        assert hardened[field] == original[field]
+        assert all(hardened[field][key] == value for key, value in original[field].items())
     assert original["tools"]["approvalMode"] == "yolo"
     assert harden_qwen_config(hardened) == hardened
     assert harden_qwen_config({"tools": {"approvalMode": "plan"}})["tools"]["approvalMode"] == "plan"
@@ -693,17 +700,16 @@ def main():
     mode.add_argument("--install", action="store_true", help="install selected agent CLIs and models if missing")
     mode.add_argument("--check", action="store_true", help="read-only diagnostics; nonzero if not fully configured")
     mode.add_argument("--security-check", action="store_true", help="read-only static privacy review; exit 2 pending security approval")
-    parser.add_argument("--context", type=int, choices=[32768, 49152, 65536, 98304],
+    parser.add_argument("--context", type=int, choices=CONTEXTS,
                         default=DEFAULT_CONTEXT)
     parser.add_argument("--model", choices=["both", "qwen36", "qwen38"], default="both")
     parser.add_argument("--pull", action="store_true", help="download missing selected models")
-    parser.add_argument("--agent", choices=["both", "junie", "qwen"], default="both")
+    parser.add_argument("--agent", choices=["both", "junie", "qwen"], default="qwen")
     parser.add_argument("--q8-cache", action="store_true", help="experimental quantized K/V cache")
     parser.add_argument("--verify", action="store_true", help="repeat short inference even if configured")
-    parser.add_argument("--harden", action="store_true", help="merge safer local model and approval defaults; requires --apply, --install or --check")
+    parser.add_argument("--harden", action="store_true", default=True,
+                        help="compatibility flag; confirmation defaults are now always applied")
     args = parser.parse_args()
-    if args.harden and not (args.apply or args.install or args.check):
-        parser.error("--harden requires --apply, --install or --check")
     if args.self_test:
         self_test()
         security_self_test()
@@ -738,7 +744,8 @@ def main():
     report("Apple Silicon", "VERIFIED")
     if not shutil.which("docker"):
         raise RuntimeError("Install and start Docker Desktop with Model Runner enabled")
-    for key in ("DOCKER_HOST", "DOCKER_CONTEXT", "MODEL_RUNNER_HOST", "MODEL_RUNNER_CONTEXT"):
+    for key in ("DOCKER_HOST", "DOCKER_CONTEXT", "MODEL_RUNNER_HOST", "MODEL_RUNNER_CONTEXT",
+                "DEFAULT_REGISTRY", "INSECURE_REGISTRY"):
         if os.environ.get(key):
             raise RuntimeError(f"Unset {key} only after verifying you are using local Docker Desktop")
     if run("docker", "context", "show").stdout.strip() != "desktop-linux":
@@ -746,18 +753,20 @@ def main():
     report("Docker CLI / desktop-linux context", "VERIFIED")
     memory = int(run("sysctl", "-n", "hw.memsize").stdout.strip())
     report("Physical memory", "VERIFIED", f"{memory / 1024**3:.0f} GiB")
-    if memory < 32 * 1024**3 and args.context == DEFAULT_CONTEXT:
-        raise RuntimeError("96K profile targets a 32 GiB or larger Mac")
-    if args.context == DEFAULT_CONTEXT:
-        report("96K on 32 GiB", "WARNING", "experimental, especially dense Qwen3.8")
+    if memory < 32 * 1024**3:
+        raise RuntimeError("These Q4 profiles target a 32 GiB or larger Mac")
+    if args.context > 40960:
+        report("Context above 40K", "WARNING", "experimental on 32 GiB, especially dense Qwen3.8")
     status = docker("status").stdout
     if not re.search(r"llama\.cpp\s+Running", status, re.I):
         raise RuntimeError("Native llama.cpp runner not reported running; inspect docker model status")
     report("Docker Model Runner / llama.cpp", "RUNNING")
     try:
-        model_ids = {model_alias(m["id"]) for m in api("/models")["data"]}
+        api("/models")["data"]
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise RuntimeError("Verify authorized local Model Runner TCP support on port 12434") from exc
+    # Inspect identities before installing software, configuring or loading models.
+    installed_models = {model: inspect_model(model) is not None for model in selected}
 
     profiles = []
     if configure_qwen:
@@ -795,7 +804,7 @@ def main():
                 report("Junie CLI", "MISSING")
                 ready = False
         for model in selected:
-            present = model_alias(model) in model_ids
+            present = installed_models[model]
             report(model, "ALREADY INSTALLED" if present else "MISSING")
             match = stored_config(model, args.context, flags) if present else False
             report(model + " stored runtime", "CONFIGURED" if match is True else
@@ -809,7 +818,7 @@ def main():
         return 0 if ready else 1
 
     # Preflight all files before any model/config mutations.
-    missing = [m for m in selected if model_alias(m) not in model_ids]
+    missing = [m for m in selected if not installed_models[m]]
     if missing and not (args.install or args.pull):
         raise RuntimeError("Models missing; use --install or --apply --pull")
     # A config-only run must not depend on parsing the running-model list.
@@ -846,13 +855,14 @@ def main():
             report(model, "ALREADY INSTALLED")
         else:
             report(model, "INSTALLING", "large model download")
-            docker("pull", model, timeout=7200)
-            if model_alias(model) not in {model_alias(m["id"]) for m in api("/models")["data"]}:
-                raise RuntimeError(f"Downloaded model not found: {model}")
+            pull_locked_model(model)
             report(model, "INSTALLED")
+        report(model + " manifest digest", "VERIFIED", model_digest(model))
 
     # Two configured models do not mean two resident models. Only load one at a time.
     for model in selected:
+        if inspect_model(model) is None:
+            raise RuntimeError("Selected model disappeared before configuration")
         match = runtime_matches[model]
         if match is True and not args.verify:
             report(model + " stored runtime", "UNCHANGED")
@@ -875,10 +885,10 @@ def main():
 
     for path, raw, _, desired in profiles:
         save_settings(raw, desired, path)
-    report("Setup", "COMPLETE", "stored settings and short smoke tests only; full 96K not validated")
+    report("Setup", "COMPLETE", f"stored {args.context // 1024}K settings; full-context stress test still required")
     if args.harden:
         report("Privacy and security", "REVIEW REQUIRED",
-               "User defaults only; audit and telemetry unchanged; run --security-check")
+               "User defaults only; existing explicit telemetry policy preserved; run --security-check")
     if configure_junie:
         for key in keys:
             print(f"  {shlex.quote(binary or 'junie')} --model custom:{key}-local")

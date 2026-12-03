@@ -1,290 +1,176 @@
-# Qwen optimization — MacBook Air M4
+# Qwen optimization — MacBook Air M4, 32 GB
 
-Install and configure local Qwen3.6 and Qwen3.8 coding-agent profiles on Apple Silicon with Docker Desktop Model Runner (native llama.cpp/Metal), standalone Junie CLI and standalone Qwen Code CLI (also usable with compatible IDE integrations).
+Reproducible local coding setup using Docker Desktop Model Runner, native llama.cpp/Metal and Qwen Code. The default profile uses **32K context, Q4_K_M weights and one inference slot**. A 40K option is available. Models run sequentially.
 
-**Both models default to 96K (98,304 tokens).** This is an experimental profile on 32 GiB unified memory, especially for dense Qwen3.8. The models are alternatives, not concurrent inference workers. A short inference does not prove full-context stability. Use only in environments authorized for local AI processing.
+| Role | Model | Context by default | Artifact publisher |
+| --- | --- | --- | --- |
+| PLAN / REVIEW | Qwen3.8-27B | 32,768 | Docker Verified Publisher |
+| IMPLEMENT | Qwen3.6-35B-A3B | 32,768 | Docker Verified Publisher |
 
-## Prerequisites
+Alibaba publishes the original models in the [Qwen organization](https://huggingface.co/Qwen). This setup downloads quantized GGUF packages published by **Docker**. Their origin, exact OCI manifest digests and the pinned Qwen Code release are recorded in [config/sources.lock.json](config/sources.lock.json). The quantized packages are a separate distribution from Alibaba's original weights. A verified publisher or a matching digest does not certify that a model or runtime is vulnerability-free.
 
-- Apple Silicon macOS, 32 GiB or more for 96K, Python 3.9+.
-- Docker Desktop already installed and running, with Model Runner and authorized host TCP access on loopback port 12434 enabled.
-- Local Docker context `desktop-linux`. No remote Docker/Model Runner overrides.
-- Authorized internet access for the official Junie/Qwen Code installers and Docker model registry if components are missing. Allow adequate free disk space for both model downloads. The Qwen Code standalone installer bundles Node.js, so Homebrew and a separate Node.js installation are not required.
-- Close IntelliJ IDEA, Air, Junie, Qwen Code and other inference clients before applying configuration. Stop unrelated loaded models manually. Do not send corporate data to an unapproved agent or endpoint.
+## Install on another Mac
 
-No sudo, system memory tuning, security-policy changes or container deletion are performed by setup. Official installers can update the user shell PATH. Installation uses the current upstream standalone release rather than a pinned version; existing CLI installations are reused and not upgraded.
+Prerequisites:
 
-## Quick start
+- Apple Silicon macOS with at least 32 GiB unified memory and Python 3.9+.
+- Current [Docker Desktop](https://www.docker.com/products/docker-desktop/) installed and running. Enable Model Runner and host TCP access on loopback port `12434` in Docker Desktop settings.
+- Docker context `desktop-linux`. Run as a regular user. Close other coding agents and inference clients during setup.
+- Internet access for the initial official Qwen Code release and Docker model downloads. Allow tens of gigabytes of free disk space for the two Q4 models.
 
 ```bash
 git clone https://github.com/ivanhomziak/qwen-optimization-m4.git
 cd qwen-optimization-m4
-python3 setup.py --self-test
-python3 setup.py --check
-python3 setup.py --install
+bash bootstrap.sh
 ```
 
-The repository is private; authenticate to GitHub first. For an existing checkout, run `git pull --ff-only`.
+This runs offline tests, installs the pinned Qwen Code standalone archive with its bundled Node.js, downloads both models by digest, verifies their identities, configures 32K/one slot, runs short synthetic inference tests and saves Qwen Code profiles. Each tested model is unloaded afterwards. Installation does not require Homebrew or a separate Node.js installation. Docker Desktop is a manual prerequisite.
 
-`--install` installs selected agent CLIs (Junie and Qwen Code by default) only if missing, downloads missing selected models, configures runtime parameters, performs short local inference tests when runtime configuration needs changing, and updates the selected agent profiles. Existing installed components are reused. The two models are tested sequentially and unloaded after their tests. If the stored runtime configuration already matches, it is not reapplied and the smoke test is skipped unless `--verify` is requested.
+The managed Qwen Code installation lives under `~/.local/share/qwen-optimization-m4/qwen-code-0.29.3/`. Use `workflow.py` below or the absolute executable path printed by setup. Existing global `qwen` executables and shell startup files are preserved. Qwen Code is now the default agent. Optional existing Junie installations can still receive profiles with `--agent both` or `--agent junie`.
 
-```bash
-# Standalone Junie only, with both models
-python3 setup.py --install --agent junie
-
-# Standalone Qwen Code only, with both models
-python3 setup.py --install --agent qwen
-
-# Verify Qwen Code executable and both stored model profiles
-python3 setup.py --check --agent qwen
-
-# Install/configure just one model
-python3 setup.py --install --model qwen36
-python3 setup.py --install --model qwen38
-
-# Reapply configuration without downloads
-python3 setup.py --apply
-
-# Explicitly repeat short inference tests
-python3 setup.py --apply --verify
-
-# Read-only diagnostics; exit 0 only if all selected stored settings match
-python3 setup.py --check
-
-# Preview commands only, no checks or changes
-python3 setup.py
-```
-
-Use `--apply --pull` to permit missing model downloads without installing agent executables. `--check` verifies selected CLI executables via `--version`; a missing or unusable executable returns nonzero. `--apply` only writes profiles, and reports a missing CLI rather than installing it. `--check` does not load models, run inference, install packages, or write configuration files. It reports UNVERIFIED when stored runtime readback is unavailable; this is not evidence that the runner is misconfigured. It returns nonzero for missing, mismatched, or unverifiable requirements. A failing prerequisite stops the check.
-
-## Configuration
-
-| Setting | Qwen3.6 | Qwen3.8 |
-| --- | --- | --- |
-| Docker model | ai/qwen3.6:35b-a3b-q4_K_M | ai/qwen3.8:latest |
-| Role | Primary engineering agent | Alternative deep reviewer |
-| Default context | 98,304 | 98,304 |
-| Parallel slots | 1 | 1 |
-| Qwen Code output limit | 8,192 | 8,192 |
-| Qwen Code compaction target | 0.50 | 0.50 |
-| Qwen Code timeout / stream idle | 600,000 ms | 600,000 ms |
-| Qwen Code retries | 1 | 1 |
-| Temperature | 0.6 | 0.6 |
-| Top-p | 0.95 | 0.95 |
-| Junie custom profile | qwen36-local | qwen38-local |
-| KV cache | Backend default | Backend default |
-
-The Qwen3.8 tag is the previously used Docker model; `latest` is mutable, so it is not a reproducible digest pin. The context includes input, conversation history, tool results and output.
-
-The script queries stored runtime configuration using `docker model configure show MODEL` when available (with read-only GET fallback for compatible runners). It compares the stored context and complete runtime flag list, rather than the model's maximum context reported by `docker model inspect`. If readback is unavailable on an older runner, it explicitly reports UNVERIFIED and reapplies on install/apply. It never uses an old success receipt as proof of the current config.
-
-When changing a model, the script replaces its runtime flags, unloads selected loaded models first, and validates a new runtime initialization line (`n_slots = 1, n_ctx_slot = 98304`) plus a short synthetic completion. It does not stop unrelated models; it requires them to be stopped manually before setup. A changed log format, rotation or unavailable readback may limit verification. Close all inference clients to avoid races during configuration.
-
-Agent profiles are written after the selected runtime changes/tests finish. JSON files are backed up privately when changed, replaced atomically individually, and not rewritten if already identical. Other provider entries and unrelated settings are preserved. Qwen3.6 is selected by default in Qwen Code when both models are configured. Selecting one model changes its profile and Qwen Code default but does not remove the other model. Existing named Junie profiles are replaced with generated settings. No agent approval or sandbox policies are modified. Strict JSON is required.
-
-Junie profiles are stored at `$JUNIE_HOME/models/qwen36-local.json` and `$JUNIE_HOME/models/qwen38-local.json` (default `~/.junie/models/`). Each uses `apiType: OpenAICompletion`, `maxContextLength: 98304`, and the full loopback endpoint `http://127.0.0.1:12434/engines/v1/chat/completions`. Both Junie model roles inherit their selected model; there is no separate faster model. Junie manages its own output-token budget and compaction.
-
-Qwen Code settings are written to `~/.qwen/settings.json` with `contextWindowSize: 98304` for both selected models, the local API base and AGENTS.md as a context filename. The compaction option requires a compatible agent version. Project or managed settings may override user configuration.
-
-## Start and switch models
-
-### Qwen Code CLI
-
-From the root of an authorized project, with Docker Desktop running and Junie/other inference clients closed:
-
-```bash
-DMR_API_KEY=not-needed qwen --auth-type openai --model docker.io/ai/qwen3.6:35b-a3b-q4_K_M
-```
-
-To switch to Qwen3.8, close Qwen Code first and unload the previous model if it is still resident:
-
-```bash
-docker model ps
-docker model unload ai/qwen3.6:35b-a3b-q4_K_M
-DMR_API_KEY=not-needed qwen --auth-type openai --model docker.io/ai/qwen3.8:latest
-```
-
-Before switching back, close the agent and unload `ai/qwen3.8:latest` if still resident. Only one inference sequence is configured per model; this does not globally prevent two different models from being loaded. Keep one agent/model active at a time.
-
-If `qwen` is not on PATH, use the absolute executable path printed by setup (the official standalone shim defaults to `~/.local/bin/qwen`), or restart the terminal. The placeholder API key is only for the local Docker endpoint; no cloud account is required for local inference. On first run verify the selected model and endpoint and follow normal project-trust and permission prompts. Project/managed settings can override user settings. Do not select an unapproved provider or change managed policies.
-
-Try a synthetic prompt, `Reply with OK. Do not use any tools.`, then check `docker model ps` and `/stats` in the agent. `/compress` requests manual compaction; the 50% automatic threshold is a target, not a hard runtime limit. The setup checks the CLI version and stored settings; the optional Docker smoke test does not exercise Qwen Code's agent loop.
-
-### Resume a Qwen Code session after reconfiguration
-
-In the existing Qwen Code session, use `/compress-fast` if supported by the installed version to trim old tool outputs and thinking blocks without an additional LLM call. This is lossy; important findings and source references should be retained in an approved local checkpoint before discarding detail. Exit normally with `/quit` once the agent has stopped executing tools.
-
-Update this setup checkout separately from the project checkout:
+For an existing checkout, close agent sessions and run:
 
 ```bash
 git pull --ff-only
+bash bootstrap.sh
+```
+
+Repeated setup reuses matching artifacts and configuration. It checks model identity again. To repeat inference even when settings already match, add `--verify`.
+
+```bash
+# 40K on both models; validate memory pressure on the actual laptop
+bash bootstrap.sh --context 40960
+
+# Install only the engineer for a single-model baseline
+bash bootstrap.sh --model qwen36
+
+# Read-only operational diagnostics for the default two-model profile
+python3 setup.py --check
+
+# Offline tests without Docker, downloads or user-settings writes
 python3 setup.py --self-test
-python3 setup.py --apply --harden
-python3 setup.py --check --harden
+python3 -m unittest discover -s tests -v
 ```
 
-Return to exactly the same authorized project directory, branch and working tree, and resume the last saved session:
+Use the same `--context`, `--model`, `--agent` and `--q8-cache` choices with `--check` as with installation. A fresh machine will fail `--check` until installation completes. `--check` does not load a model or prove full-context stability.
+
+## PLAN → IMPLEMENT → REVIEW
+
+Run these from this setup checkout, pointing `--project` at the repository you want to work on. Configure **both models with the same context** for this launcher. Finish and exit each interactive session before starting the next one.
 
 ```bash
-DMR_API_KEY=not-needed qwen --auth-type openai --model docker.io/ai/qwen3.6:35b-a3b-q4_K_M --continue
+python3 workflow.py plan --project /absolute/path/to/project \
+  --task "Plan asynchronous payment processing. Inspect existing code and prepare spec, plan, contracts and tasks for my approval."
+
+python3 workflow.py implement --project /absolute/path/to/project \
+  --task "I approve specs/001-payments/plan.md. Implement T001 from specs/001-payments/tasks.md and run its acceptance checks."
+
+python3 workflow.py review --project /absolute/path/to/project \
+  --task "Review the current diff against specs/001-payments. Report defects and test evidence."
 ```
 
-For Qwen3.8, substitute `docker.io/ai/qwen3.8:latest`. Prefer the original model when resuming. Use `--resume` instead of `--continue` to choose a specific saved session, retaining the explicit local model and provider arguments. Session recording must already be enabled and permitted by local retention policy; do not enable or export it for sensitive code without authorization. Resuming restores saved conversation history, not the live KV cache or interrupted tool execution. It does not roll back file changes. Inspect the working-tree diff and existing test reports before continuing; do not repeat already completed or non-idempotent operations blindly.
+The implementation command is an example of **explicit plan approval**. Use it after reviewing your actual plan and replace the feature path/task ID.
 
-The new output budget (8192 tokens) can reduce truncation but leaves less room for prompt/history. The 50% compaction target can reduce late compression failures but is not a hard threshold or guarantee. If restored history is still too large, use `/compress-fast` if available, or start a fresh session with an approved compact checkpoint. Work on one failing test class at a time. Never use full Maven logs or entire graph files as context. Junie retains its native output and compression behavior.
+`workflow.py` selects the local model/provider, checks both configured profiles and model identities, prevents a second launcher session with a local lock, unloads the previous selected model and unloads the active model on normal exit/error. It refuses to unload unrelated models. Other applications can bypass this launcher's lock, so keep IDE agents and other inference clients closed. After a forced termination, inspect `docker model ps` and unload any remaining model manually.
 
-References: [Qwen Code session workflows](https://qwenlm.github.io/qwen-code-docs/en/users/common-workflow/), [Commands](https://qwenlm.github.io/qwen-code-docs/en/users/features/commands/).
+All roles use interactive confirmation for edits and shell commands. An existing stricter `plan` approval mode is preserved. The launcher disables extensions and rejects declared auto-approval rules, hooks, MCP servers, proxies, and conflicting project/system routing settings. Review those integrations separately before enabling them through a separately configured agent session. This check is not a complete audit of every possible runtime override.
 
-### Junie CLI
+The [role prompts](prompts/) define behavior and handoff expectations. They do **not** create filesystem access controls. The agent runs with your user's permissions. Use a dedicated checkout with no credentials, review requested commands and diffs, and use an independently configured sandbox/VM when stronger isolation is required. Running the inference engine through Docker does not isolate a host coding agent.
 
-From the root of an authorized project, with Docker Desktop running:
+For a 40K installation, add `--context 40960` to each workflow command. For an experimental Q8 KV-cache installation, also add `--q8-cache`.
+
+## Spec Kit and bounded context
+
+Spec Kit provides commands, templates and artifacts. Model selection and lifecycle belong to this launcher. Spec Kit and Graphify are optional project tools, installed and reviewed separately from model setup.
+
+With the current official Specify CLI already installed, add its Qwen integration in the target project:
 
 ```bash
-junie --model custom:qwen36-local
+cd /absolute/path/to/project
+specify integration install qwen
 ```
 
-For Qwen3.8, close the current agent session, unload Qwen3.6 (if still loaded), then start the other model:
+For a new project, use `specify init my-project --integration qwen`. Read the [official integration instructions](https://github.github.com/spec-kit/integrations/qwen.html) for the installed version. These commands create project instructions; review them before use.
 
-```bash
-docker model ps
-docker model unload ai/qwen3.6:35b-a3b-q4_K_M
-junie --model custom:qwen38-local
-```
+| Phase | Suggested Spec Kit commands | Handoff |
+| --- | --- | --- |
+| PLAN | `/speckit.specify`, `/speckit.clarify`, `/speckit.plan`, `/speckit.tasks`, `/speckit.analyze` | Approved spec, plan, contracts, task IDs and acceptance checks |
+| IMPLEMENT | `/speckit.implement`, restricted in the prompt to the approved task | Diff, test results, completed task and remaining work |
+| REVIEW | Review against artifacts; `/speckit.converge` when supported | Findings and acceptance-criteria coverage |
 
-Before returning to Qwen3.6, close the agent and unload Qwen3.8 if still loaded:
+Establish `/speckit.constitution` once per project and use `/speckit.checklist` when useful. Availability depends on your installed Spec Kit version. A slash command does not switch models or enforce the architect's permissions.
 
-```bash
-docker model unload ai/qwen3.8:latest
-junie --model custom:qwen36-local
-```
+A feature of roughly 1,000 lines should be split by behavior and dependencies. Keep a compact checkpoint with artifact paths, decisions, changed files, validation results and the next task. Load the current task plus relevant code. Avoid full repository dumps and full Maven logs. A second model has to demonstrate a quality benefit over the single-model baseline.
 
-If Junie is not yet on PATH, use `~/.local/bin/junie` or the executable path printed by setup. If Junie prompts for onboarding, select the local custom profile. The script does not configure cloud accounts or suppress onboarding. IntelliJ IDEA and Ollama are not required. Graphify and SpecKit are separate project tools, not installed by setup.
+## Configuration and context budgets
 
-## Statuses and validation
-
-Example status output (illustrative, not a measured result):
-
-```text
-[VERIFIED] Apple Silicon
-[RUNNING] Docker Model Runner / llama.cpp
-[ALREADY INSTALLED] ai/qwen3.6:35b-a3b-q4_K_M
-[ALREADY INSTALLED] ai/qwen3.8:latest
-[ALREADY INSTALLED] Junie CLI
-[ALREADY INSTALLED] Qwen Code CLI
-[UNCHANGED] ai/qwen3.6:35b-a3b-q4_K_M stored runtime
-[SKIPPED] ai/qwen3.6:35b-a3b-q4_K_M smoke test — use --verify to repeat
-[CONFIGURED] ai/qwen3.8:latest runtime
-[PASSED] ai/qwen3.8:latest — short inference; slots=1, context=98304
-```
-
-```bash
-docker model ps
-docker model logs 2>&1 | grep -E 'n_slots|n_ctx_slot' | tail -10
-sysctl vm.swapusage
-open -a "Activity Monitor"
-```
-
-Test progressively larger approved synthetic prompts or representative tasks. Observe Memory Pressure, swap activity, latency, context errors and tool-call reliability. Qwen3.8 96K may be too demanding for 32 GiB; do not assume both profiles can run simultaneously or that configured capacity means stable inference.
-
-## Security and privacy review
-
-Run the static assessment before using either agent with sensitive repositories:
-
-```bash
-python3 setup.py --security-check
-python3 setup.py --security-check --agent qwen
-python3 setup.py --security-check --agent junie
-```
-
-This is separate from the operational `--check`. It reads only selected local agent profiles, does not run agent executables, load models, access the network, read credential stores or session logs, or modify settings. It reports categories, not configuration values, tokens, endpoint URLs, prompts, or source code. The command intentionally exits 2 (review required), even when all inspected fields look appropriate: static configuration cannot establish effective policy or prove absence of unauthorized data egress.
-
-| Control | Assessment |
+| Setting | Default |
 | --- | --- |
-| Qwen Code product usage statistics | Reports explicit boolean setting or unverified |
-| Qwen Code OpenTelemetry | Reports explicit boolean setting or unverified |
-| Prompt / sensitive span logging | Reports explicit boolean settings or unverified |
-| OpenAI API debug logging | Reports explicit boolean setting or unverified |
-| Selected Qwen Code and Junie model endpoints | Checks exact expected loopback endpoint and model profile identity |
-| Qwen Code user-level MCP declarations and tool permissions | Flags for review; does not determine effective permissions |
-| Junie effective statistics sharing, MCP, approval policy | Unverified; administrator review |
-| Docker Desktop analytics, extensions, updates, logs, network egress | Requires separate administrator review |
+| Context per model | 32,768 tokens |
+| Optional target | 40,960 tokens |
+| Parallel inference slots | 1 per model |
+| Qwen Code maximum output | 8,192 tokens per request |
+| Automatic compaction target | 50% |
+| Request / stream idle timeout | 600 seconds |
+| Agent retries | 1 |
+| Temperature / top-p | 0.6 / 0.95 |
+| KV cache | Backend default; `--q8-cache` is experimental |
+| Qwen Code automatic updates | Disabled to retain the selected release; update pins deliberately |
 
-`CONFIGURED OFF` means an explicit false in the inspected JSON, not a proven runtime state. Missing or unsupported fields are `UNVERIFIED`, not presumed safe. Project settings, managed settings, CLI flags and environment overrides may take precedence. Check the installed version's documentation. This assessment does not detect all external services or inspect live traffic.
+Input, instructions, tool results, history, reasoning and generated output compete for context. Compaction is lossy and the threshold is not a hard limit. Saving a checkpoint is still necessary. The default does not enable speculative decoding/MTP. A model or runtime supporting it does not mean this configuration uses it.
 
-### Opt-in local agent hardening
-
-For an explicitly authorized local development environment, close all agent sessions before applying:
-
-```bash
-python3 setup.py --self-test
-python3 setup.py --apply --harden
-python3 setup.py --check --harden
-python3 setup.py --security-check
-```
-
-For a new installation use `python3 setup.py --install --harden`. The usual `--agent`, `--model`, `--context` and `--q8-cache` choices still apply. Use the actual desired context and cache profile; the default is 96K and backend-default cache for both models. Like ordinary apply/install, this can reconfigure the selected Docker Model Runner profiles and test them sequentially if runtime settings differ. The final security check intentionally exits 2, because approval and effective network enforcement cannot be established from files alone.
-
-Hardening merges the documented Qwen Code `tools.approvalMode: "default"` (preserves an existing stricter `plan` mode) into the selected user settings, and Junie's `model: "custom:qwen36-local"` (or selected single model) and `brave: false` into `~/.junie/config.json`. Both Junie model profiles and Qwen Code provider profiles retain the selected local endpoint. Changes use the existing private backup and atomic per-file writer. The Junie hardening path supports the default Junie home only; custom locations require administrator review.
-
-Unrelated provider entries, MCP declarations, tool exclusions, hooks, telemetry, audit configuration and update policy are preserved. No managed security files, credentials, firewall, EDR, DLP, system proxies, or project trust controls are modified. An existing corporate policy takes precedence; do not use this mode to override it. The updated security check flags additional provider declarations and reports stored approval defaults, not effective approvals.
-
-Before processing confidential data, have the security team confirm the installed agent versions honor these defaults and enforce approved egress and tool permissions. In particular, Junie documentation notes that built-in JetBrains AI models may be used for summarization if available; a local custom profile does not prove that every helper invocation stays local. Do not select a cloud provider if it is not approved. Qwen Code's model picker may persist a separate endpoint selection; a conflicting stored endpoint is reported for review rather than silently overwritten.
-
-References: [Qwen Code settings](https://qwenlm.github.io/qwen-code-docs/en/users/configuration/settings/), [Junie config.json](https://junie.jetbrains.com/docs/junie-cli-configuration.html), [Junie custom models](https://junie.jetbrains.com/docs/custom-llm-models.html).
-
-### Reviewable Qwen Code privacy configuration
-
-The file [config/qwen-privacy.example.json](config/qwen-privacy.example.json) is a JSON fragment for a personal or explicitly approved test environment whose policy permits opting out of optional vendor statistics and diagnostic logging. It is not a full settings file and is not automatically applied by setup.
-
-For an authorized deployment, the administrator should review the fragment against the installed agent version and existing configuration, then merge the approved fields into `~/.qwen/settings.json` through the organization's configuration management. Preserve unrelated model profiles, security settings, permissions, and required corporate logging. In particular, do not disable OpenTelemetry if it is required for organizational audit. Restart the agent and use `python3 setup.py --security-check --agent qwen` to inspect the stored values.
-
-The fragment does not prevent network access, eliminate local session records, guarantee that no data is sent, or override managed configuration. Verify helper models (including compaction, advisor, vision, and fallback routes when supported), provider settings, MCP, extensions, hooks, and actual egress separately. A configured loopback main model is not evidence that every helper call stays local.
-
-Junie has a separate documented anonymous-statistics CLI option, not a model-profile JSON field. Its approved value must be selected by the administrator. Docker Desktop analytics and Graphify/SpecKit external integrations are also controlled separately. Do not copy Qwen Code fields into Junie profiles. Required security monitoring, EDR, DLP, audit, and security updates must remain intact.
-
-### Required controls for financial or regulated environments
-
-- Obtain written organizational approval for the specific agent, version, model, data classification and use case before processing nonpublic code.
-- Have the security team review optional vendor analytics and sensitive-content logging separately from mandatory corporate audit. Apply only administrator-approved settings through the organization's configuration management.
-- Enforce approved provider and MCP allowlists, network egress policy, filesystem isolation, least privilege and human approval externally. Loopback inference alone is insufficient.
-- Do not expose production credentials, customer data, payment systems, production databases or unrestricted infrastructure tools to the agent.
-- Review dependencies, installer provenance, extensions, updates, session storage and retention. Use approved synthetic data for validation and verify actual egress through authorized security testing.
-- Preserve corporate EDR, DLP, audit, monitoring, managed policies and security updates. Never bypass these controls.
-- Treat generated output as untrusted until reviewed and verified by approved deterministic checks.
-
-Neither `--install`, `--apply`, nor `--harden` changes the telemetry or monitoring controls. This repository does not certify DORA compliance or guarantee zero egress. It is not a substitute for organizational risk assessment.
-
-References: [Qwen Code settings](https://qwenlm.github.io/qwen-code-docs/en/users/configuration/settings/), [Junie CLI reference](https://junie.jetbrains.com/docs/parameters.html).
-
-## Recovery
-
-Close all clients first. Use the same context on the runner and both agent profiles for each model.
+The prior 48K, 64K and 96K options remain explicit experiments. Start at 32K on the M4 Air and evaluate 40K with representative tasks. Watch Activity Monitor Memory Pressure, swap growth, time to first token, long-prompt latency, tool-call errors and test pass rates. Screenshots labelled “Estimated” are not measurements of this laptop.
 
 ```bash
-# Reduce only Qwen3.8 to 64K, leave Qwen3.6 at 96K
-python3 setup.py --apply --model qwen38 --context 65536
+python3 setup.py --apply --context 40960
+python3 setup.py --check --context 40960
 
-# Reduce both models to 64K
-python3 setup.py --apply --context 65536
+# Return both models to 32K
+python3 setup.py --apply --context 32768
 
-# Experimental quantized KV cache, on Qwen3.8 only
-python3 setup.py --apply --model qwen38 --q8-cache
-
-# Restore default 96K and default cache flags for both
-python3 setup.py --apply
+# Explicit experiment, not the default recommendation for 32 GB
+python3 setup.py --apply --context 98304
 ```
 
-Other supported contexts: 32768 and 49152. The Q8 option passes `--flash-attn on --cache-type-k q8_0 --cache-type-v q8_0`; support is not guaranteed. Omitting it replaces these explicit flags with the default profile flags.
+Stored runtime checks compare context, backend and the full runtime flag list. Smoke tests check a fresh initialization with one slot and the requested context plus a short synthetic completion. They do not fill the context window or test the coding agent's complete tool loop. Log format changes or unavailable runtime readback can cause verification to fail.
 
-If installation or smoke tests fail, runner configuration may already have changed; profile writes are not a multi-file transaction. Use `--check` and reapply the desired context or restore previously saved JSON backups. If you selected only one agent, synchronize the other before using it. Docker VM resource limits remain manual (4 GiB VM memory and 60-second Resource Saver are a starting point if compatible with your container workloads; not inference memory limits).
+Qwen settings are merged into `~/.qwen/settings.json`. The old Qwen3.8 `latest` provider entry is migrated to the explicit Q4 tag. Other provider entries and unrelated settings are preserved. Existing `tools.allowed` and `permissions.allow` auto-approval lists are cleared; deny rules remain. Existing stricter plan mode remains. Each changed JSON file receives a private backup and an atomic replacement. Concurrent file changes are rejected.
 
-## References
+## Supply chain, privacy and limitations
 
-- [Docker Model Runner configuration](https://docs.docker.com/ai/model-runner/configuration/)
-- [Docker Model Runner configure show implementation](https://github.com/docker/model-runner/blob/main/cmd/cli/commands/configure_show.go)
-- [Qwen3.8 Docker model](https://hub.docker.com/r/ai/qwen3.8)
-- [Qwen Code official installation](https://github.com/QwenLM/qwen-code/blob/main/docs/users/quickstart.md)
+- **Model identity:** downloads use immutable OCI digest references from the lock file. Before configuration/inference, default `docker model inspect` JSON must return the expected full manifest digest. A changed or unknown artifact stops setup. The OpenAI API's `owned_by` field is not publisher verification. Docker handles layer-integrity validation during download; this script does not independently rehash every cached model byte.
+- **Agent installation:** a fixed official QwenLM GitHub release is downloaded over HTTPS. Size and SHA256 are verified before extraction. Archive traversal, symlinks, hardlinks, special files and duplicate paths are rejected. No downloaded installer shell script, pickle model or model-provided Python is executed. The agent executable is run only after successful archive verification and layout validation.
+- **Trust boundary:** checksums establish artifact identity relative to this repository's lock file. They do not detect malicious learned behavior, prove the publisher's account was never compromised, or protect against an already compromised local account. GGUF/data files can still trigger bugs in their readers. Keep macOS, Docker Desktop and the inference runtime updated.
+- **Tool access:** confirmation defaults reduce unattended actions. The selected model can suggest unsafe commands. Inspect each approval and the resulting diff. User/project/system settings, environment variables, MCP servers, extensions and skills need their own review. Prompt instructions are not a sandbox.
+- **Network:** inference profiles point to `127.0.0.1:12434`. The Model Runner API has no authentication; keep it on loopback. `DMR_API_KEY=not-needed` is a client placeholder. Local routing alone does not enforce a network deny rule. Tools, dependencies and extensions can contact external services.
+- **Privacy:** missing Qwen usage-statistics/telemetry/prompt-logging fields default to off on setup. Explicit existing values are preserved for review, including required organizational logging. Cross-session agent messaging defaults to off. Settings from other scopes may override these values. Docker Desktop analytics and optional Junie telemetry are separate.
+
+```bash
+python3 setup.py --security-check --agent qwen
+```
+
+This static report reads profiles without inference, network access or changes. Exit code `2` means that effective behavior still needs review. It does not certify zero egress or policy compliance. The legacy `--harden` flag remains accepted; confirmation defaults are now always part of apply/install.
+
+For Junie, install the executable from [JetBrains](https://www.jetbrains.com/junie/) yourself first, then run `python3 setup.py --install --agent both`. This repository no longer runs a mutable Junie installer automatically. It generates `~/.junie/models/qwen36-local.json` and `qwen38-local.json` and sets `brave: false` in the default Junie home. Junie helper routing and telemetry require separate validation. The sequential workflow launcher uses Qwen Code.
+
+## Updates, recovery and session continuity
+
+Update the source lock only after checking the publisher's release/tag page, complete digest/checksum and release notes. Do not copy a checksum from the same untrusted download you are trying to validate. Run offline tests, then a short inference and a representative task on the Mac. Qwen Code auto-updates are disabled for reproducibility, so periodically review and update its pinned version for security fixes.
+
+On an identity mismatch, inspect `docker model inspect MODEL` and the lock file before taking action. Setup deliberately stops rather than replacing an unexpected installed artifact. Removal/re-download is a separate explicit decision. Do not bypass the check by inventing a digest.
+
+On a failed install or smoke test, model/runtime state may already have changed. JSON profile updates are atomic individually, not a transaction across all files. Re-run `--check` with your desired options, then `--apply` or `--install` after resolving the reported failure. Restore a named JSON backup when necessary. Failed archive staging is removed automatically.
+
+For session continuation, use a compact checkpoint in the target repository or run the absolute Qwen executable printed by setup with the same local `--auth-type openai --model MODEL --approval-mode default` arguments and `--continue`/`--resume`. Use the same project and branch. Resuming restores saved conversation history, not an interrupted command or live KV cache. Review the current diff/test reports before repeating work. Direct CLI sessions bypass the workflow launcher's lock and additional preflight checks.
+
+## Validation and sources
+
+Offline checks cover profile migration/idempotence, 32K/40K settings, confirmation bypass removal, identity failures before side effects, digest-based pulls, archive checksum failures, safe extraction, managed installation reuse, launcher locking and role routing. They use mocks for downloads and Docker. Physical MacBook Air M4 installation, real GGUF tool calls, full-context memory usage and throughput remain to be measured.
+
+- [Official Qwen3.6-35B-A3B](https://huggingface.co/Qwen/Qwen3.6-35B-A3B)
+- [Official Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B)
+- [Docker Qwen3.6 artifacts](https://hub.docker.com/r/ai/qwen3.6/tags) and [Qwen3.8 artifacts](https://hub.docker.com/r/ai/qwen3.8/tags)
+- [Pinned Qwen Code release](https://github.com/QwenLM/qwen-code/releases/tag/v0.29.3)
 - [Qwen Code settings](https://qwenlm.github.io/qwen-code-docs/en/users/configuration/settings/)
-- [Junie custom models](https://junie.jetbrains.com/docs/custom-llm-models.html)
-
-Validation: built-in self-tests cover configuration merging, both model profiles, stored runtime matching, installer command selection with mocks, CLI status, launch command construction, static privacy-field and endpoint validation, and temporary-file backup/concurrent-change detection. Physical MacBook Air M4 installation/inference, agent tool calling and full 96K stress testing are still required.
+- [Docker Model Runner execution and isolation](https://docs.docker.com/ai/model-runner/)
+- [Spec Kit](https://github.com/github/spec-kit) and [Qwen integration](https://github.github.com/spec-kit/integrations/qwen.html)
