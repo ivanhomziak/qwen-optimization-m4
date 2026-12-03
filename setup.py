@@ -19,6 +19,14 @@ import urllib.parse
 MODEL = "ai/qwen3.6:35b-a3b-q4_K_M"
 MODEL_ID = "docker.io/" + MODEL
 MODELS = {"qwen36": (MODEL, "Qwen3.6"), "qwen38": ("ai/qwen3.8:latest", "Qwen3.8")}
+STANDARD_KEYS = ("qwen36", "qwen38")
+MTP_KEYS = {"qwen36": "qwen36-mtp", "qwen38": "qwen38-mtp"}
+MODELS.update({
+    "qwen36-mtp": ("ai/qwen3.6:35b-a3b-mtp-q4_K_M", "Qwen3.6 MTP"),
+    "qwen38-mtp": ("local/qwen3.8:27b-mtp-q4_K_M", "Qwen3.8 MTP"),
+})
+# The dense MTP model must be packaged locally from reviewed, compatible GGUF.
+LOCAL_MTP_MODEL = MODELS["qwen38-mtp"][0]
 DEFAULT_CONTEXT = 98304
 QWEN_OUTPUT_TOKENS = 8192
 QWEN_COMPACTION_THRESHOLD = 0.50
@@ -361,14 +369,50 @@ def unload(model):
         raise RuntimeError(f"{model} still loaded after unload")
     report(model, "UNLOADED")
 
-def smoke_test(model, context):
+def runtime_flags(q8_cache=False, mtp=False, draft_tokens=2):
+    if not 1 <= draft_tokens <= 6:
+        raise ValueError("MTP draft tokens must be in 1..6")
+    flags = ["--parallel", "1"]
+    if q8_cache or mtp:
+        flags += ["--flash-attn", "on", "--cache-type-k", "q8_0", "--cache-type-v", "q8_0"]
+    if mtp:
+        flags += ["--spec-type", "draft-mtp", "--spec-draft-n-max", str(draft_tokens)]
+    return flags
+
+def selected_keys(model, mtp=False):
+    keys = list(STANDARD_KEYS) if model == "both" else [model]
+    return [MTP_KEYS[key] for key in keys] if mtp else keys
+
+def mtp_stats(logs):
+    # Only MTP-specific statistics count; generic draft or ngram stats do not.
+    return [(int(generated), int(accepted)) for generated, accepted in re.findall(
+        r"statistics\s+draft[-_]mtp:[^\n]*?#gen tokens\s*=\s*(\d+),\s*#acc tokens\s*=\s*(\d+)",
+        logs, re.I)]
+
+def fresh_mtp_stats(before, after):
+    prior, current = mtp_stats(before), mtp_stats(after)
+    if len(current) <= len(prior) or current[:len(prior)] != prior:
+        raise RuntimeError("Fresh MTP statistics unavailable; inspect runner logs and MTP weights")
+    generated, accepted = current[-1]
+    if not 0 < accepted <= generated:
+        raise RuntimeError("MTP produced no accepted draft tokens; check compatibility")
+    return generated, accepted
+
+def fresh_decode_rate(before, after):
+    pattern = r"(?m)^[^\n]*?(?<!prompt )\beval time\s*=[^\n]*?([\d.]+)\s+tokens per second\)"
+    # The negative lookbehind excludes the prompt eval line.
+    prior, current = re.findall(pattern, before), re.findall(pattern, after)
+    return float(current[-1]) if len(current) > len(prior) and current[:len(prior)] == prior else None
+
+def smoke_test(model, context, mtp=False):
     before = docker("logs", timeout=60)
     pattern = r"n_slots\s*=\s*(\d+).*?n_ctx_slot\s*=\s*(\d+)"
-    prior = re.findall(pattern, before.stdout + before.stderr)
+    before_logs = before.stdout + before.stderr
+    prior = re.findall(pattern, before_logs)
     started = datetime.datetime.now()
     response = api("/chat/completions", {
         "model": "docker.io/" + model,
-        "messages": [{"role": "user", "content": "Reply with OK."}],
+        "messages": [{"role": "user", "content": "Write a Java class with five simple pure methods and JUnit 5 tests. Output code only; no tools."}],
         "max_tokens": 512, "stream": False}, timeout=600)
     choices = response.get("choices", [])
     if not choices or not isinstance(choices[0].get("message"), dict):
@@ -377,14 +421,68 @@ def smoke_test(model, context):
     if not (message.get("content") or message.get("reasoning_content")):
         raise RuntimeError("Empty completion")
     after = docker("logs", timeout=60)
-    actual = re.findall(pattern, after.stdout + after.stderr)
+    after_logs = after.stdout + after.stderr
+    actual = re.findall(pattern, after_logs)
     names = loaded_models()
     if not names or any(model_alias(n) != model_alias(model) for n in names):
         raise RuntimeError("Cannot attribute runtime confirmation to the selected model")
-    if len(actual) <= len(prior) or actual[-1] != ("1", str(context)):
+    if len(actual) <= len(prior) or actual[:len(prior)] != prior or actual[-1] != ("1", str(context)):
         raise RuntimeError("Fresh n_slots=1 / n_ctx_slot confirmation not found; inspect runner logs")
+    if mtp:
+        generated, accepted = fresh_mtp_stats(before_logs, after_logs)
+        report(model + " MTP", "VERIFIED", f"{accepted}/{generated} draft tokens accepted ({accepted / generated:.1%})")
+    rate = fresh_decode_rate(before_logs, after_logs)
+    report(model + " decode rate", "MEASURED" if rate is not None else "UNVERIFIED",
+           f"{rate:.2f} tokens/s (synthetic smoke prompt)" if rate is not None else "timing unavailable")
     report(model, "PASSED", f"short inference; slots=1, context={context}; "
            f"{(datetime.datetime.now()-started).total_seconds():.1f}s")
+
+def mtp_self_test():
+    assert DEFAULT_CONTEXT == 98304
+    assert selected_keys("both") == ["qwen36", "qwen38"]
+    assert selected_keys("both", True) == ["qwen36-mtp", "qwen38-mtp"]
+    assert selected_keys("qwen38", True) == ["qwen38-mtp"]
+    assert runtime_flags() == ["--parallel", "1"]
+    flags = runtime_flags(mtp=True)
+    assert flags == ["--parallel", "1", "--flash-attn", "on", "--cache-type-k", "q8_0",
+                     "--cache-type-v", "q8_0", "--spec-type", "draft-mtp", "--spec-draft-n-max", "2"]
+    assert runtime_flags(mtp=True, draft_tokens=6)[-1] == "6"
+    for invalid in (0, 7):
+        try:
+            runtime_flags(mtp=True, draft_tokens=invalid)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Invalid draft length accepted")
+    keys = selected_keys("both", True)
+    cfg = combined_profile({}, DEFAULT_CONTEXT, keys)
+    assert combined_profile(cfg, DEFAULT_CONTEXT, keys) == cfg
+    for key in keys:
+        model = MODELS[key][0]
+        assert junie_profile(DEFAULT_CONTEXT, key)["maxContextLength"] == 98304
+        assert junie_profile(DEFAULT_CONTEXT, key)["id"] == "docker.io/" + model
+        assert any(e["id"] == "docker.io/" + model and
+                   e["generationConfig"]["contextWindowSize"] == 98304
+                   for e in cfg["modelProviders"]["openai"])
+    baseline = combined_profile(cfg, DEFAULT_CONTEXT, selected_keys("both"))
+    assert baseline["model"]["name"] == MODEL_ID
+    assert len(baseline["modelProviders"]["openai"]) == 4
+    old = "statistics draft-mtp: #gen tokens = 4, #acc tokens = 3\n"
+    new = "statistics  draft-mtp: #calls(b,g,a) = 1 152 152, #gen drafts = 152, #acc drafts = 125, #gen tokens = 304, #acc tokens = 237\n"
+    assert fresh_mtp_stats(old, old + new) == (304, 237)
+    for invalid in (old, new, old + "statistics ngram: #gen tokens = 5, #acc tokens = 4\n",
+                    old + "statistics draft-mtp: #gen tokens = 5, #acc tokens = 0\n"):
+        try:
+            fresh_mtp_stats(old, invalid)
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("Missing or stale MTP evidence accepted")
+    timing = "prompt eval time = 25.0 ms / 4 tokens (6.25 ms per token, 160.00 tokens per second)\n"
+    timing += "        eval time = 100.0 ms / 2 tokens (50.0 ms per token, 20.00 tokens per second)\n"
+    assert fresh_decode_rate("", timing) == 20.0
+    assert fresh_decode_rate(timing, timing) is None
+    assert fresh_decode_rate("", timing.splitlines()[0]) is None
 
 def self_test():
     original = {"env": {"KEEP": "yes"}, "context": {"fileName": "QWEN.md"},
@@ -412,10 +510,11 @@ def self_test():
         assert j["maxContextLength"] == context
         assert "apiKey" not in j
         assert "primaryModel" not in j and "fasterModel" not in j
-    both = combined_profile(original, DEFAULT_CONTEXT, list(MODELS))
+    both = combined_profile(original, DEFAULT_CONTEXT, list(STANDARD_KEYS))
     assert both["model"]["name"] == MODEL_ID
-    assert combined_profile(both, DEFAULT_CONTEXT, list(MODELS)) == both
-    for key, (model, _) in MODELS.items():
+    assert combined_profile(both, DEFAULT_CONTEXT, list(STANDARD_KEYS)) == both
+    for key in STANDARD_KEYS:
+        model = MODELS[key][0]
         j = junie_profile(DEFAULT_CONTEXT, key)
         assert j["id"] == "docker.io/" + model and j["maxContextLength"] == DEFAULT_CONTEXT
         matches = [e for e in both["modelProviders"]["openai"] if e["id"] == j["id"]]
@@ -492,7 +591,7 @@ def self_test():
     assert QWEN_COMPACTION_THRESHOLD == 0.50
     assert QWEN_OUTPUT_TOKENS == 8192
     assert both["context"]["autoCompactThreshold"] == QWEN_COMPACTION_THRESHOLD
-    for key in MODELS:
+    for key in STANDARD_KEYS:
         entry = next(e for e in both["modelProviders"]["openai"]
                      if e.get("id") == "docker.io/" + MODELS[key][0])
         assert entry["generationConfig"]["samplingParams"]["max_tokens"] == QWEN_OUTPUT_TOKENS
@@ -635,11 +734,11 @@ def security_check(keys, agent):
     return 2
 
 def security_self_test():
-    sample = combined_profile({}, DEFAULT_CONTEXT, list(MODELS))
+    sample = combined_profile({}, DEFAULT_CONTEXT, list(STANDARD_KEYS))
     sample["privacy"] = {"usageStatisticsEnabled": False}
     sample["telemetry"] = {"enabled": True, "logPrompts": "false"}
     sample["mcpServers"] = {}
-    rows = dict(qwen_security_findings(sample, list(MODELS)))
+    rows = dict(qwen_security_findings(sample, list(STANDARD_KEYS)))
     assert rows["Qwen Code privacy.usageStatisticsEnabled"] == "CONFIGURED OFF"
     assert rows["Qwen Code telemetry.enabled"] == "CONFIGURED ON"
     assert rows["Qwen Code telemetry.logPrompts"] == "UNVERIFIED"
@@ -670,20 +769,20 @@ def security_self_test():
     assert harden_qwen_config({"tools": {"approvalMode": "plan"}})["tools"]["approvalMode"] == "plan"
     j_original = {"brave": True, "auto-update": True, "hooks": {"sentinel": []},
                   "mcp-locations": ["approved"], "provider": "approved"}
-    j = harden_junie_config(j_original, list(MODELS))
+    j = harden_junie_config(j_original, list(STANDARD_KEYS))
     assert j["brave"] is False and j["model"] == "custom:qwen36-local"
-    assert harden_junie_config(j, list(MODELS)) == j
+    assert harden_junie_config(j, list(STANDARD_KEYS)) == j
     for field in ("auto-update", "hooks", "mcp-locations", "provider"):
         assert j[field] == j_original[field]
     assert harden_junie_config({}, ["qwen38"])["model"] == "custom:qwen38-local"
     assert dict(junie_user_security_findings(j))["Junie stored brave mode"] == "CONFIRMATION CONFIGURED"
-    extra = combined_profile({}, DEFAULT_CONTEXT, list(MODELS))
-    assert dict(qwen_security_findings(extra, list(MODELS)))["Qwen Code additional stored model routes"] == "NO ADDITIONAL DECLARATIONS"
+    extra = combined_profile({}, DEFAULT_CONTEXT, list(STANDARD_KEYS))
+    assert dict(qwen_security_findings(extra, list(STANDARD_KEYS)))["Qwen Code additional stored model routes"] == "NO ADDITIONAL DECLARATIONS"
     extra["modelProviders"]["openai"].append({"id": [], "baseUrl": BASE})
-    assert dict(qwen_security_findings(extra, list(MODELS)))["Qwen Code additional stored model routes"] == "REVIEW REQUIRED"
+    assert dict(qwen_security_findings(extra, list(STANDARD_KEYS)))["Qwen Code additional stored model routes"] == "REVIEW REQUIRED"
     extra["modelProviders"]["openai"].pop()
     extra["modelProviders"]["anthropic"] = [{"id": "test-external"}]
-    assert dict(qwen_security_findings(extra, list(MODELS)))["Qwen Code additional stored model routes"] == "REVIEW REQUIRED"
+    assert dict(qwen_security_findings(extra, list(STANDARD_KEYS)))["Qwen Code additional stored model routes"] == "REVIEW REQUIRED"
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -699,30 +798,41 @@ def main():
     parser.add_argument("--pull", action="store_true", help="download missing selected models")
     parser.add_argument("--agent", choices=["both", "junie", "qwen"], default="both")
     parser.add_argument("--q8-cache", action="store_true", help="experimental quantized K/V cache")
+    parser.add_argument("--enable-mtp", action="store_true",
+                        help="experimental MTP profiles; 96K default retained; implies Q8 KV cache and Flash Attention")
+    parser.add_argument("--mtp-draft-tokens", type=int, choices=range(1, 7), default=None,
+                        help="maximum draft tokens, 1..6 (default 2; requires --enable-mtp)")
     parser.add_argument("--verify", action="store_true", help="repeat short inference even if configured")
     parser.add_argument("--harden", action="store_true", help="merge safer local model and approval defaults; requires --apply, --install or --check")
     args = parser.parse_args()
+    if args.mtp_draft_tokens is not None and not args.enable_mtp:
+        parser.error("--mtp-draft-tokens requires --enable-mtp")
+    if args.enable_mtp and args.context != DEFAULT_CONTEXT:
+        parser.error("MTP profiles require the 96K (98304 tokens) context")
     if args.harden and not (args.apply or args.install or args.check):
         parser.error("--harden requires --apply, --install or --check")
     if args.self_test:
         self_test()
+        mtp_self_test()
         security_self_test()
         print("Static security-review self-tests passed.")
         return
     if args.security_check:
         if args.pull or args.verify or args.q8_cache:
             parser.error("--security-check cannot download, run inference or configure cache")
-        keys = list(MODELS) if args.model == "both" else [args.model]
+        keys = selected_keys(args.model, args.enable_mtp)
         return security_check(keys, args.agent)
     if args.check and (args.pull or args.verify):
         parser.error("--check cannot download or run inference")
-    keys = list(MODELS) if args.model == "both" else [args.model]
+    keys = selected_keys(args.model, args.enable_mtp)
     selected = [MODELS[key][0] for key in keys]
     configure_junie = args.agent in ("both", "junie")
     configure_qwen = args.agent in ("both", "qwen")
-    flags = ["--parallel", "1"]
-    if args.q8_cache:
-        flags += ["--flash-attn", "on", "--cache-type-k", "q8_0", "--cache-type-v", "q8_0"]
+    flags = runtime_flags(args.q8_cache, args.enable_mtp, args.mtp_draft_tokens or 2)
+    if args.enable_mtp:
+        report("MTP", "EXPERIMENTAL", "96K, one slot; actual draft acceptance must be verified")
+        if LOCAL_MTP_MODEL in selected:
+            report(LOCAL_MTP_MODEL, "LOCAL ONLY", "prepackage a reviewed embedded-MTP GGUF; see README")
     for model in selected:
         print("docker model configure --context-size", args.context, model, "--", " ".join(flags))
     if not (args.apply or args.install or args.check):
@@ -810,6 +920,8 @@ def main():
 
     # Preflight all files before any model/config mutations.
     missing = [m for m in selected if model_alias(m) not in model_ids]
+    if LOCAL_MTP_MODEL in missing:
+        raise RuntimeError("Qwen3.8 MTP requires a reviewed local embedded-MTP GGUF; package it as documented in README. No automatic third-party download.")
     if missing and not (args.install or args.pull):
         raise RuntimeError("Models missing; use --install or --apply --pull")
     # A config-only run must not depend on parsing the running-model list.
@@ -817,7 +929,7 @@ def main():
     # runner mutation will actually be performed.
     runtime_matches = {model: stored_config(model, args.context, flags)
                        if model not in missing else False for model in selected}
-    needs_runner_work = args.verify or any(match is not True for match in runtime_matches.values())
+    needs_runner_work = args.verify or args.enable_mtp or any(match is not True for match in runtime_matches.values())
     if needs_runner_work:
         active = loaded_models()
         allowed = {model_alias(m) for m in selected}
@@ -854,7 +966,7 @@ def main():
     # Two configured models do not mean two resident models. Only load one at a time.
     for model in selected:
         match = runtime_matches[model]
-        if match is True and not args.verify:
+        if match is True and not (args.verify or args.enable_mtp):
             report(model + " stored runtime", "UNCHANGED")
             report(model + " smoke test", "SKIPPED", "use --verify to repeat")
             continue
@@ -868,7 +980,9 @@ def main():
             if match is not True:
                 docker("configure", "--context-size", str(args.context), model, "--", *flags)
                 report(model + " runtime", "CONFIGURED")
-            smoke_test(model, args.context)
+            if args.enable_mtp and stored_config(model, args.context, flags) is not True:
+                raise RuntimeError("MTP requires exact runtime configuration readback before inference")
+            smoke_test(model, args.context, mtp=args.enable_mtp)
         finally:
             # Release the tested model even on a failed smoke test. Never unload unrelated models.
             unload(model)
@@ -876,6 +990,8 @@ def main():
     for path, raw, _, desired in profiles:
         save_settings(raw, desired, path)
     report("Setup", "COMPLETE", "stored settings and short smoke tests only; full 96K not validated")
+    if args.enable_mtp:
+        report("MTP", "VERIFIED", "short synthetic inference only; compare decode rate and memory pressure against Standard mode")
     if args.harden:
         report("Privacy and security", "REVIEW REQUIRED",
                "User defaults only; audit and telemetry unchanged; run --security-check")
